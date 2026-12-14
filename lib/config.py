@@ -996,6 +996,23 @@ def _validate_inventory_config() -> None:
 
 _validate_inventory_config()
 
+# ── 공정 앱(ERP) 보고 주소(reporter.ErpReporter) — 비밀값이 아니라서 저장소(config_user.json)에서 관리한다 ──
+#  토큰(ERP_INGEST_TOKEN)은 비밀값이라 lib/config_local.py(git 제외)에만 둔다. 둘을 합치는 곳은 lib/paths.erp_settings.
+#  NAS Caddy(8080) 경유 — 공정 앱 직접 포트(3006)는 NAS 보안 작업(2026-12-14)으로 닫혔다. 비우면 보고하지 않는다. 바꾸면 프로그램 재시작.
+ERP_INGEST_URL = get('ERP_INGEST_URL', "http://192.168.0.210:8080/process/api/ops/ingest")
+
+
+def _validate_erp_config() -> None:
+    """주소는 글(앞뒤 공백 제거). 글이 아니면 빈 값(보고하지 않음). 예외는 던지지 않는다."""
+    global ERP_INGEST_URL
+    if not isinstance(ERP_INGEST_URL, str):
+        print(f"[Config] ERP_INGEST_URL {ERP_INGEST_URL!r} → '' (글이 아님 — 보고하지 않음)")
+        ERP_INGEST_URL = ""
+    ERP_INGEST_URL = ERP_INGEST_URL.strip()
+
+
+_validate_erp_config()
+
 MFC_SCALE_FACTORS = {
     1: 1.0,  # Channel 1 (Ar)
     2: 1.0,  # Channel 2 (O2)

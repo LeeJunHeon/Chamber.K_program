@@ -7,6 +7,9 @@ lib/config_local.py(git 에 없음)에 DEV_MODE = True 가 있으면 개발 모�
   - ERP 리포터·구글챗은 주소·토큰 값과 무관하게 꺼진다(erp_settings / chat_webhook).
 DEV_MODE 가 없거나 False 면(장비 노트북) 운영 경로·설정을 그대로 쓴다.
 
+ERP 보고 주소 ERP_INGEST_URL 은 config_user.json(저장소)에서 관리한다(lib.config). lib/config_local.py 에는
+ERP_INGEST_TOKEN·CHAT_WEBHOOK_URL 같은 비밀값만 둔다(저장소가 public 이라 비밀값은 저장소 파일에 쓰지 않는다).
+
 NAS 경로가 필요한 곳은 전부 여기서 가져다 쓴다(lib.logger, lib.heater_logger, lib.config).
 """
 from pathlib import Path
@@ -52,12 +55,45 @@ def resolve_paths(dev_mode: bool) -> LogPaths:
                     root / "mfc")
 
 
-def erp_settings(cfg=None, dev_mode: bool = False) -> Tuple[str, str]:
-    """(ERP_INGEST_URL, ERP_INGEST_TOKEN). 개발 모드면 빈 값 → ErpReporter 비활성."""
+LEGACY_ERP_URL_NOTE = "config_local 의 ERP_INGEST_URL 은 더 이상 쓰지 않음 — config_user.json 의 ERP_INGEST_URL 사용"
+_legacy_erp_url_noted = False
+
+
+def _note_legacy_erp_url(url: str, log=None) -> None:
+    """옛 config_local 주소를 쓰지 않는다는 안내 — 프로그램 한 번 실행에 한 번만. 토큰은 남기지 않는다. 예외는 던지지 않는다."""
+    global _legacy_erp_url_noted
+    if _legacy_erp_url_noted:
+        return
+    _legacy_erp_url_noted = True
+    try:
+        if log is None:
+            from lib.logger import log_message_to_monitor as _lm
+
+            def log(msg):
+                _lm("정보", msg)
+        log(f"{LEGACY_ERP_URL_NOTE}({url or '빈 값 — 보고하지 않음'})")
+    except Exception:
+        pass
+
+
+def erp_settings(cfg=None, dev_mode: bool = False, url=None, log=None) -> Tuple[str, str]:
+    """(보고 주소, ERP_INGEST_TOKEN). 개발 모드면 빈 값 → ErpReporter 비활성.
+
+    주소는 저장소 설정 lib.config.ERP_INGEST_URL(config_user.json 으로 덮어씀 — url 을 주면 그 값),
+    토큰은 비밀값이라 config_local 의 ERP_INGEST_TOKEN. 토큰이 없으면 ErpReporter.enabled 가 거짓 → 비활성.
+    config_local 에 옛 ERP_INGEST_URL 이 남아 있어도 쓰지 않는다 — 새 주소와 다르면 log(기본 lib.logger 모니터 로그)로 한 번 안내.
+    """
     if dev_mode or cfg is None:
         return "", ""
-    return ((getattr(cfg, "ERP_INGEST_URL", "") or "").strip(),
-            (getattr(cfg, "ERP_INGEST_TOKEN", "") or "").strip())
+    if url is None:
+        from lib.config import ERP_INGEST_URL as url
+    url = url.strip() if isinstance(url, str) else ""
+    token = getattr(cfg, "ERP_INGEST_TOKEN", "")
+    token = token.strip() if isinstance(token, str) else ""
+    old = getattr(cfg, "ERP_INGEST_URL", None)
+    if isinstance(old, str) and old.strip() and old.strip() != url:
+        _note_legacy_erp_url(url, log)
+    return url, token
 
 
 def chat_webhook(cfg=None, dev_mode: bool = False, name: str = "CHAT_WEBHOOK_URL") -> str:
