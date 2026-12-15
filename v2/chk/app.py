@@ -59,6 +59,7 @@ from v2.common.transport import TransportError
 from v2.chk import startup_guard as SG
 from v2.chk.local_server import LocalServer
 from v2.chk.system import APP_RETENTION, ChkSystem, new_store, serial_transports
+from v2.chk.watchdog import install_excepthooks
 
 SIM_APP_LOG_KEEP = APP_RETENTION.sim_log  # 실행 프로그램 sim: 시뮬레이터가 받은 요청 기록 상한(system.Retention 에 모음)
 
@@ -272,6 +273,7 @@ class App:
             self.log.info("로그오프·윈도우 종료 신호 수신 가능: %s",
                           "확인 못 함" if u32 is None else ("아니오(user32 로드됨)" if u32 else "예"))
             s = self.build()
+            self._restore_hooks = install_excepthooks(s, self.log)   # 처리하지 않은 스레드 예외 → 로그·사건, tick·정지 순서면 ALL STOP(W-27 C)
             if not self.guard_ports(s):                    # 시작 보호(5-19 ②) — worker·웹 연결·tick 전에
                 self._teardown()
                 return EXIT_GUARD
@@ -292,7 +294,7 @@ class App:
                     self._stop_line("        bench 시작 보호 — 장비에 아무것도 쓰지 않고 포트·웹 연결·로컬 서버를 닫고 끝냅니다.")
                     self._teardown()
                     return EXIT_GUARD
-            self._tick_thread = self.clock.start_thread(s.loop.run, "tick")
+            self._tick_thread = s.start_tick()            # 1초 처리 스레드 — 감시(W-27 B)가 살아 있는지도 본다
             self.server.attach(s)
             self.server.start()
             self.say("실행 중 — 멈추려면 Ctrl+C (창을 닫으면 파워 출력만 끄고 끝납니다)")
@@ -603,6 +605,10 @@ class App:
             s.stop()                                       # tick 멈춤 → worker 정지(포트 닫기) → 기록 flush → 메시지 끝
         if self._tick_thread is not None:
             self._tick_thread.join(3.0)
+        restore = getattr(self, "_restore_hooks", None)
+        if restore is not None:
+            restore()
+            self._restore_hooks = None
         if self.uplink is not None:
             self.uplink.stop()                             # 남은 메시지는 보관함에(다음 시작 때 올림)
             self.uplink.bye()                              # 끝 표시(W-25 C1) — 웹이 주인 자리를 바로 비운다(다시 켜면 바로 받음)

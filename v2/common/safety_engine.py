@@ -22,11 +22,19 @@
   prod·sim 의 단계 실패 기록(error)은 그대로.
   nowait 단계는 보내기만 하고(결과 "sent") 바로 다음 단계로 — 결과는 뒤의 AWAIT 단계(Act("AWAIT", {"no": n}))가
   그 단계 한도까지 기다려 받는다(v1 정지 순서: DC OFF·RF Pulse OFF 를 보내 놓고 RF 램프다운, 그 뒤 RF Pulse 완료 대기).
+
+예외 내성(W-27 D) — 공정 쪽 on_abort·on_stop 이나 정지 순서 목록 만들기가 예외를 내도 error 사건을 남기고 정지 순서는 반드시 시작한다
+(목록을 못 만들면 ALL STOP). 정지 순서 실행(runner.run)은 try/finally — 예외가 나도 stopping 을 풀고 on_stop_done 을 부르고
+ALL STOP 순서로 대신한다. evaluate 는 규칙마다 조치를 따로 보호한다: 한 규칙의 실패가 같은 회차 다른 규칙의 조치를 지우지 않고,
+실패한 규칙은 발동 표시를 되돌려 다음 평가에서 다시 시도한다(같은 규칙의 오류 사건은 RULE_ERROR_EVERY_S 에 한 번). 중단(abort)
+규칙의 조치가 실패하면 ALL STOP 으로 대신한다(규칙이 풀릴 때까지 한 번). 예외의 traceback 은 on_internal_error(장비 쪽 — 로그 파일)로.
+굳은 정지 표시(stopping 이 서 있는데 살아 있는 정지 순서 스레드가 없음)는 stuck() 으로 알 수 있다(W-27 E).
 """
 from __future__ import annotations
 
 import collections
 import threading
+import traceback
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence
 
@@ -35,6 +43,17 @@ from v2.common.judge import Persist
 # 우선순위(작을수록 먼저)
 PRIO = {"all_stop": 0, "abort": 1, "off": 2, "notify": 3, "maintain": 4}
 EVENTS_KEEP = 20000                # 최근 기록(길이 제한 링 버퍼)
+RULE_ERROR_EVERY_S = 60.0          # 같은 규칙의 조치 예외 사건 간격(다시 시도는 평가마다)
+
+
+def exc_where(e: BaseException) -> tuple:
+    """예외가 난 마지막 줄 — (저장소 기준 파일 경로, 줄 번호). 모르면 ("", 0)."""
+    tb = traceback.extract_tb(e.__traceback__)
+    if not tb:
+        return "", 0
+    f = tb[-1].filename.replace("\\", "/")
+    i = f.rfind("/v2/")
+    return (f[i + 1:] if i >= 0 else f.rsplit("/", 1)[-1]), tb[-1].lineno
 
 
 @dataclass(frozen=True)
@@ -189,6 +208,9 @@ class SafetyEngine:
         self._threads: "collections.deque[Any]" = collections.deque(maxlen=64)   # 최근 정지 순서 스레드
         self.bench = False                         # bench 모드(장비 쓰기 금지) — 장비 쪽이 정한다
         self.bench_info_rules: frozenset = frozenset()   # bench_skip 을 info 로 남길 규칙(나머지는 warn)
+        self.on_internal_error: Optional[Callable[[str, BaseException], None]] = None   # traceback 기록(장비 쪽이 정한다)
+        self._rule_err_t: Dict[str, float] = {}    # 규칙 → 마지막 조치 예외 사건 시각
+        self._fallback_done: set = set()           # 조치 실패로 ALL STOP 을 대신한 규칙(풀릴 때까지 한 번)
 
     # ───────── 이벤트 ─────────
     def _emit(self, e: SafetyEvent) -> None:
@@ -201,6 +223,36 @@ class SafetyEngine:
 
     def fired(self, rule_id: str) -> bool:
         return self._fired.get(rule_id, False)
+
+    def _internal(self, where: str, e: BaseException, rule: str = "", text: str = "") -> None:
+        """예외 한 건 — error 사건 + traceback(on_internal_error). 어느 것도 밖으로 예외를 내지 않는다."""
+        f, ln = exc_where(e)
+        at = f" ({f}:{ln})" if f else ""
+        self._emit(SafetyEvent("error", rule or where, where, f"{text or where} 예외 {type(e).__name__}: {e}{at}", "error",
+                               self.clock.wall()))
+        if self.on_internal_error is not None:
+            try:
+                self.on_internal_error(f"safety.{where}", e)
+            except Exception:
+                pass
+
+    def _call_process(self, name: str, *a) -> bool:
+        fn = getattr(self.process, name, None)
+        if fn is None:
+            return True
+        try:
+            fn(*a)
+            return True
+        except Exception as e:
+            self._internal(name, e, text=f"공정 쪽 {name}")
+            return False
+
+    def seq_alive(self) -> bool:
+        return any(t.is_alive() for t in list(self._threads))
+
+    def stuck(self) -> bool:
+        """정지 표시는 서 있는데 살아 있는 정지 순서 스레드가 없음(W-27 E)."""
+        return self.stopping is not None and not self.seq_alive()
 
     # ───────── 평가 ─────────
     def evaluate(self, where: str, t: float, view: Any, ctx: Any) -> List[str]:
@@ -238,13 +290,32 @@ class SafetyEngine:
                 elif c is False and was_since is not None and not self._fired.get(r.id) and r.blip_code:
                     self._emit(SafetyEvent("blip", r.id, r.blip_code, f"{t - was_since:.2f} s 만에 풀림(기록만)", "info", t))
         fire.sort(key=lambda r: (PRIO[r.cls], r.order))
+        done: List[str] = []
         for r in fire:
-            self._fire(r, t, view, ctx)
+            try:
+                self._fire(r, t, view, ctx)
+                done.append(r.id)
+            except Exception as e:                    # 이 규칙만 실패 — 다른 규칙 조치는 그대로(W-27 D)
+                with self._lock:
+                    self._fired[r.id] = False         # 다음 평가에서 다시 시도
+                now = self.clock.monotonic()
+                if now - self._rule_err_t.get(r.id, -1e9) >= RULE_ERROR_EVERY_S:
+                    self._rule_err_t[r.id] = now
+                    self._internal("fire", e, rule=r.id, text=f"{r.id} 조치")
+                if r.cls == "abort" and r.id not in self._fallback_done:
+                    self._fallback_done.add(r.id)
+                    self._emit(SafetyEvent("error", r.id, "RULE_ACTION_FAILED", f"{r.id} 중단 조치 실패 — ALL STOP 으로 대신",
+                                           "error", t))
+                    self.all_stop()
         for r in release:
+            self._fallback_done.discard(r.id)
             self._emit(SafetyEvent("released", r.id, "", "", "info", t))
-            for a in r.on_release(view, ctx):
-                self._do(a, r.id, t)
-        return [r.id for r in fire]
+            try:
+                for a in r.on_release(view, ctx):
+                    self._do(a, r.id, t)
+            except Exception as e:
+                self._internal("release", e, rule=r.id, text=f"{r.id} 해제 조치")
+        return done
 
     def reset_rule(self, rule_id: str) -> None:
         with self._lock:
@@ -305,10 +376,10 @@ class SafetyEngine:
             # 켜진 장비가 없는 상태(딜레이 행 등) — 정지 순서 없이 공정 쪽이 바로 정리한다
             with self._lock:
                 self.stopping = None
-            self.process.on_abort(reason)
+            self._call_process("on_abort", reason)
             return True
-        self.process.on_abort(reason)
-        self._start_seq("abort", self.stop_steps())
+        self._call_process("on_abort", reason)        # 예외여도 정지 순서는 시작한다(W-27 D)
+        self._start_named("abort", self.stop_steps)
         return True
 
     def end_row(self, skip=()) -> bool:
@@ -318,8 +389,22 @@ class SafetyEngine:
             if not self.process.active or self.stopping is not None:
                 return False
             self.stopping = "row_end"
-        self._start_seq("row_end", self.stop_steps(skip) if skip else self.stop_steps())
+        self._start_named("row_end", (lambda: self.stop_steps(skip)) if skip else self.stop_steps)
         return True
+
+    def _start_named(self, name: str, make: Callable[[], List[Step]]) -> None:
+        """정지 순서 목록을 만들어 시작 — 목록을 못 만들면 error 사건 + ALL STOP(W-27 D)."""
+        try:
+            steps = make()
+        except Exception as e:
+            self._internal("stop_steps", e, rule=name, text=f"{name} 정지 순서 목록")
+            with self._lock:
+                if self.stopping == name:
+                    self.stopping = None
+            self.all_stop()
+            self._call_process("on_stop_done", name)
+            return
+        self._start_seq(name, steps)
 
     def run_seq(self, name: str, steps: List[Step]) -> None:
         """공정 쪽이 이어서 내는 정지 순서(정지 중 표시를 이 이름으로 — 그동안 STOP·중단은 late_stop 으로 간다)."""
@@ -333,10 +418,8 @@ class SafetyEngine:
             if not self.process.active or self.stopping is not None:
                 return False
             self.stopping = "stop"
-        on_stop = getattr(self.process, "on_stop", None)
-        if on_stop:
-            on_stop()
-        self._start_seq("stop", self.stop_steps())
+        self._call_process("on_stop")                 # 예외여도 정지 순서는 시작한다(W-27 D)
+        self._start_named("stop", self.stop_steps)
         return True
 
     def all_stop(self) -> None:
@@ -347,7 +430,12 @@ class SafetyEngine:
             if self.process.active and self.run_reason is None:
                 self.run_reason = "ALL_STOP"
         self._emit(SafetyEvent("fired", "ALL_STOP", "ALL_STOP", f"이전 정지 상태 {prev}", "error", self.clock.wall()))
-        self._start_seq("all_stop", self.all_stop_steps())
+        try:
+            steps = self.all_stop_steps()
+        except Exception as e:                        # 목록을 못 만들면 조건 없이 표 그대로(장비 쪽 기본)
+            self._internal("all_stop_steps", e, rule="all_stop", text="ALL STOP 목록")
+            steps = self.all_stop_fallback_steps()
+        self._start_seq("all_stop", steps)
 
     # 장비 쪽이 덮어쓴다
     def stop_steps(self, skip=()) -> List[Step]:
@@ -356,20 +444,35 @@ class SafetyEngine:
     def all_stop_steps(self) -> List[Step]:
         return []
 
+    def all_stop_fallback_steps(self) -> List[Step]:
+        """ALL STOP 목록을 만들지 못했을 때 — 장비 쪽이 덮어쓴다(조건 없이 전부)."""
+        return []
+
     def _start_seq(self, name: str, steps: List[Step]) -> None:
         self._emit(SafetyEvent("seq_start", name, "", f"{len(steps)}단계", "info", self.clock.wall()))
 
         def run():
-            res = self.runner.run(name, steps)
-            self.seq_results[name] = res
-            with self._lock:
-                if self.stopping == name:
-                    self.stopping = None
+            res: List[tuple] = []
+            failed = False
             try:
-                self.process.on_stop_done(name)
-            except Exception as e:
-                self._emit(SafetyEvent("error", name, "", f"on_stop_done 예외 {e!r}", "error", self.clock.wall()))
+                res = self.runner.run(name, steps)
+            except Exception as e:                    # 실행기 예외 — stopping 을 풀고 ALL STOP 으로 대신(W-27 D)
+                failed = True
+                self._internal("runner", e, rule=name, text=f"{name} 정지 순서 실행")
             finally:
+                self.seq_results[name] = res
+                with self._lock:
+                    if self.stopping == name:
+                        self.stopping = None
+                if failed and name != "all_stop":
+                    try:
+                        self.all_stop()
+                    except Exception as e:
+                        self._internal("all_stop", e, rule=name, text="대신하는 ALL STOP")
+                try:
+                    self.process.on_stop_done(name)
+                except Exception as e:
+                    self._internal("on_stop_done", e, rule=name, text="공정 쪽 on_stop_done")
                 self.clock.notify()           # 순서가 끝났음을 기다리는 쪽을 깨운다
         self._threads.append(self.clock.start_thread(run, f"safety-{name}"))
 

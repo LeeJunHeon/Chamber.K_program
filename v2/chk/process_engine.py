@@ -427,20 +427,48 @@ class ProcessEngine:
             return self._reject("RECIPE_INVALID", "내용 있는 행이 없음")
         return out, None
 
-    def _check_row(self, r: Dict[str, Any]) -> tuple:
-        """행 하나 → (정리된 행, 사유). 블록 행 {"process_name"(선택), "blocks": [...]} 또는 v1 행·딜레이 행."""
+    def _check_row(self, r: Dict[str, Any], quiet: bool = False) -> tuple:
+        """행 하나 → (정리된 행, 사유). 블록 행 {"process_name"(선택), "blocks": [...]} 또는 v1 행·딜레이 행.
+        quiet = 다시 검사(W-27 F) — 거부 사건(reject)을 내지 않는다."""
         if "blocks" in r:
             if set(r) - {"process_name", "blocks"} or not isinstance(r.get("process_name", ""), (str, type(None))):
                 return self._reject("RECIPE_INVALID", "블록 행은 process_name(문자열)·blocks 만")
             bl, errs, warns = BK.check_blocks(r["blocks"], self.cfg)
             if errs:
-                self._emit(ProcEvent("reject", "; ".join(errs[:5]), _row_error_code(errs), {"errors": errs}))
+                if not quiet:
+                    self._emit(ProcEvent("reject", "; ".join(errs[:5]), _row_error_code(errs), {"errors": errs}))
                 return self._reject(_row_error_code(errs), errs[0])
             return {"process_name": r.get("process_name") or "", "blocks": bl}, None
         ok, errs, _ = RC.check_process_row(r, self.cfg)
         if errs:
             return self._reject(_row_error_code(errs), errs[0])
         return ok, None
+
+    def _recheck_rows(self) -> Optional[str]:
+        """적재된 비딜레이 행을 지금 설정으로 적재 때와 같은 검사(_check_row) — 맞지 않으면 사유(reject_detail = "n행: …").
+        적재 뒤 설정이 바뀐 경우(예: RFPULSE_MAX_POWER 를 낮춤) 시작했다가 장비 드라이버가 값을 거부해 1초 처리가 죽던 경로(W-27 F)."""
+        for i, r in enumerate(self.rows, 1):
+            if r.get("delay_s") is not None:
+                continue
+            self.reject_detail = ""
+            _, err = self._check_row(r, quiet=True)
+            if err:
+                self.reject_detail = f"{i}행: {self.reject_detail}"[:300] if self.reject_detail else f"{i}행"
+                return err
+        return None
+
+    def recheck_loaded(self) -> Optional[str]:
+        """설정 적용 뒤(ConfigApply) — 적재(LOADED)된 레시피를 다시 검사해 맞지 않으면 경고 사건(적재는 그대로, 시작만 거부)."""
+        with self._lock:
+            if self.state != "LOADED" or not self.rows:
+                return None
+            keep = self.reject_detail
+            why = self._recheck_rows()
+            detail, self.reject_detail = self.reject_detail, keep
+            if why:
+                self._emit(ProcEvent("warn", f"설정이 바뀌어 적재한 레시피를 시작할 수 없음 · {detail}", "RECIPE_RECHECK_FAILED",
+                                     {"level": "warn", "reason": why, "detail": detail}))
+            return why
 
     def _row_uses(self, r: Dict[str, Any]) -> Dict[str, Any]:
         """적재된 행이 쓰는 장비. v1 행은 그 행의 기본 템플릿과 같은 판단(지금 _device_guard 와 같은 조건)."""
@@ -511,6 +539,9 @@ class ProcessEngine:
                 return "CLEANUP_RUNNING"
             if not self.rows:
                 return "RECIPE_NOT_LOADED"
+            why = self._recheck_rows()                    # 적재 뒤 설정이 바뀌었으면 지금 설정으로 다시(W-27 F)
+            if why:
+                return why
             if self.heater.recipe_running and any(r.get("delay_s") is None and self._row_uses(r)["heater"]
                                                   for r in self.rows):
                 return "HEATER_RECIPE_CONFLICT"
@@ -728,21 +759,29 @@ class ProcessEngine:
                 return "LINK_DOWN"
         return None
 
-    def stop(self) -> None:
+    def stop(self) -> Optional[str]:
         """사용자 STOP — 지금 행 중단 + 리스트 취소(v1 ProcessService.stop). 공정 밖이면 지난 공정이 남긴 출력만 정리
-        (남은 게 없으면 아무것도 하지 않음 — v1)."""
+        (남은 게 없으면 아무것도 하지 않음 — v1). 정지 순서를 시작하지 못하면 사유(W-27 E): 정지 표시만 굳어 있으면
+        (살아 있는 정지 순서 없음) ALL STOP 으로 정리하고 STOP_SEQUENCE_STUCK, 아니면 STOP_NOT_STARTED."""
         with self._lock:
             if self.state in ("CSV_DELAY", "CSV_BETWEEN"):
                 self._cancel_list("USER_STOP")
                 self._cleanup_left()
-                return
+                return None
             if self.state == "STOPPING":
                 self.late_stop("aborted", "USER_STOP")
-                return
+                return None
             if self.state in ACT and self.safety is not None:
-                self.safety.stop()
-                return
+                if self.safety.stop():
+                    return None
+                if self.safety.engine.stuck():
+                    self.safety.clear_stuck("STOP 요청")
+                    return "STOP_SEQUENCE_STUCK"
+                self._emit(ProcEvent("warn", f"STOP 을 받았지만 정지 순서를 시작하지 못함(정지 상태 {self.safety.engine.stopping})",
+                                     "STOP_NOT_STARTED", {"level": "error", "stopping": self.safety.engine.stopping}))
+                return "STOP_NOT_STARTED"
             self._cleanup_left()
+            return None
 
     # ── 남긴 출력 ──
     def left_on(self, item: str) -> bool:
@@ -979,7 +1018,9 @@ class ProcessEngine:
                 self._set_state("CSV_DELAY")
                 return
             n, i = len(self.rows), self.csv_index + 1
-            why = self._template_guard(r)                 # 장비 값 출처 단계의 장비 값을 그사이 모르게 됐으면(5-19 ③)
+            self.reject_detail = ""
+            _, why = self._check_row(r, quiet=True)       # 리스트 중 설정이 바뀌었으면 다음 행을 지금 설정으로(W-27 F)
+            why = why or self._template_guard(r)          # 장비 값 출처 단계의 장비 값을 그사이 모르게 됐으면(5-19 ③)
             if why:
                 self._emit(ProcEvent("warn", f"{i}행: {self.reject_detail}", why))
                 self._cancel_list(why)
@@ -1216,6 +1257,17 @@ class ProcessEngine:
                 self._next_row()
                 return
             if self.state not in ACT or self.runner is None:
+                return
+            eng = self.safety.engine if self.safety is not None else None
+            if eng is not None and eng.stopping in ("abort", "stop", "all_stop") and self.state != "STOPPING":
+                # 정지 순서가 도는데 공정이 아직 진행 상태(on_abort·on_stop 이 예외로 끝남) — 스텝을 더 돌리지 않고 정지 상태로
+                # (정지 순서가 끈 출력을 다음 스텝이 다시 켜지 않게, W-27 D)
+                kind, code = (("aborted", "USER_STOP") if eng.stopping == "stop"
+                              else ("error", eng.run_reason or "PROGRAM_INTERNAL_ERROR"))
+                if self.end_kind is None or self.end_kind == "done":
+                    self.end_kind, self.end_code = kind, code
+                self._halt()
+                self._set_state("STOPPING")
                 return
             self.rfc.tick(view.get("rf.fwd_w"), view.get("rf.ref_w"))
             self._settle_feed(view)

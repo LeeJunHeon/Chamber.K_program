@@ -143,6 +143,9 @@ def _code_event_kinds() -> set:
     found = set()
     chk_all = "\n".join(_src(str(p.relative_to(V2))) for p in sorted((V2 / "chk").rglob("*.py")))
     common_all = "\n".join(_src(str(p.relative_to(V2))) for p in sorted((V2 / "common").rglob("*.py")))
+    # 프로그램 자체(W-27) — ChkSystem._sysev("kind", …) 는 SystemEvent(source app)
+    for k in re.findall(r'_sysev\(\s*"([a-z_]+)"', chk_all):
+        found.add(("app", k))
     for cls, source in (("ProcEvent", "process"), ("SafetyEvent", "safety"), ("HeaterEvent", "heater")):
         for k in re.findall(cls + r'\(\s*"([a-z_]+)"', chk_all + common_all):
             found.add((source, k))

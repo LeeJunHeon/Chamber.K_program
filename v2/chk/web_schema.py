@@ -109,6 +109,11 @@
                 버전 25(W-25): 새 설정 RF_UNCOMMANDED_GRACE_SEC(RF 끈 뒤 명령 없는 출력 유예), 사유 MFC_COMM_LOSS 를 지우고 S52 는
                 MFC_COMM_LOST, 사유 POWER_SETTINGS·사건(장비 노트북 전원 설정·읽기 실패), '두절' → '끊김'(설정 이름·설명·규칙 이름),
                 params[].unused(아무 동작도 하지 않는 설정 — 평소 보기에서 숨김), S10 에 셔터 닫기
+                버전 26(W-27~W-29): 안전 구조·끄기 보장 — 새 설정 TICK_STALL_ALL_STOP_SEC·INTERNAL_ERROR_ALL_STOP_COUNT 등,
+                사유 PROGRAM_INTERNAL_ERROR(공정 중단)·STOP_NOT_STARTED·STOP_SEQUENCE_STUCK(STOP 응답)·TICK_STALLED·THREAD_DIED·
+                INTERNAL_ERROR_REPEATED·INTERNAL_ERROR_RECOVERED·RECIPE_RECHECK_FAILED·LOCK_BUSY·RULE_ACTION_FAILED,
+                사건 종류 app internal_error·internal_recovered·internal_error_repeated·tick_stalled·thread_died
+                (source app, level error — 프로그램 자체 오류)
   crossRules    키 사이 규칙 설명 · dropped v2 에서 뺀 v1 키
   commands      명령(종류·경로·역할·허용 상태·조건·인자·benchOk) · preconditions · reasons(사유 코드) · plcButtons.
                 benchOk = bench(장비 쓰기 금지)에서도 받는 명령 — false 인 명령은 bench 에서 BENCH_READ_ONLY 로 거부된다
@@ -147,7 +152,7 @@ from v2.chk import recipe as RC
 from v2.chk import safety_rules as SR
 from v2.chk import snapshot_fields as SF
 
-EXPORT_VERSION = 25
+EXPORT_VERSION = 26
 
 # 웹이 받는 공정 기록 이벤트(ProcEvent kind → data 키) — 웹 단계에서 그대로 event·run_* 메시지로 올린다
 EVENTS: tuple = (
@@ -201,6 +206,9 @@ EVENT_LABEL: Dict[tuple, str] = {
     ("mfc", "params_changed"): "컨트롤러 값이 바뀜", ("plc", "rf_write_dropped"): "RF 늦은 쓰기 버림",
     ("app", "keep_awake_on"): "절전 막기 시작", ("app", "keep_awake_off"): "절전 막기 끝",
     ("app", "power_settings"): "장비 노트북 전원 설정", ("app", "power_settings_unread"): "전원 설정 읽기 실패",
+    ("app", "internal_error"): "프로그램 오류", ("app", "internal_recovered"): "프로그램 오류 뒤 정상",
+    ("app", "internal_error_repeated"): "같은 처리 오류 반복", ("app", "tick_stalled"): "1초 처리 멈춤",
+    ("app", "thread_died"): "프로그램 처리 멈춤",
     ("process", "targets"): "장착 타겟 채움", ("inventory", "targets_read_failed"): "장착 타겟 읽기 실패",
     ("inventory", "targets_read_ok"): "장착 타겟 읽기 복구", ("inventory", "targets_changed"): "장착 타겟 바뀜",
     ("dc", "identity"): "장비 확인", ("dc", "syst_err"): "장비 자체 오류 기록", ("dc", "last_state"): "전원 복귀 때 출력 설정",
@@ -287,6 +295,11 @@ EVENT_DESC: Dict[tuple, str] = {
     ("app", "keep_awake_off"): "절전 막기를 풀었습니다.",
     ("app", "power_settings"): "덮개를 닫거나 오래 쓰지 않으면 절전되는 전원 설정이라 운전 중에 노트북이 멈출 수 있습니다.",
     ("app", "power_settings_unread"): "윈도우 전원 설정을 읽지 못했습니다. 설정은 바꾸지 않았습니다.",
+    ("app", "internal_error"): "프로그램 처리 하나에서 오류가 났습니다. 다른 처리는 계속하며, 공정·히터에 쓰는 처리면 공정을 멈추고 히터를 끕니다.",
+    ("app", "internal_recovered"): "오류가 나던 프로그램 처리가 다시 정상으로 돌았습니다.",
+    ("app", "internal_error_repeated"): "같은 처리가 이어서 오류를 내 켜진 출력을 ALL STOP 으로 모두 껐습니다.",
+    ("app", "tick_stalled"): "1초 처리가 멈춰 안전 확인을 할 수 없어 ALL STOP 으로 모두 껐습니다. 프로그램을 다시 시작하세요.",
+    ("app", "thread_died"): "프로그램 처리 하나가 오류로 끝났습니다. 1초 처리나 정지 순서면 ALL STOP 으로 모두 껐습니다.",
     ("inventory", "targets_read_failed"): "재고관리에서 장착 타겟을 읽지 못했습니다. 공정은 그대로 진행합니다.",
     ("inventory", "targets_read_ok"): "재고관리에서 장착 타겟을 다시 읽었습니다.",
     ("inventory", "targets_changed"): "재고관리의 Gun1·Gun2 장착 타겟이 바뀌었습니다.",
@@ -404,6 +417,9 @@ EVENT_KINDS: tuple = (
     ("mfc", "params_changed", "컨트롤러 값 바뀜", _M), ("plc", "rf_write_dropped", "RF 늦은 쓰기 버림", _D),
     ("app", "keep_awake_on", "절전 막기 시작", _D), ("app", "keep_awake_off", "절전 막기 끝", _D),
     ("app", "power_settings", "장비 노트북 전원 설정", _M), ("app", "power_settings_unread", "전원 설정 읽기 실패", _D),
+    ("app", "internal_error", "프로그램 오류", _M), ("app", "internal_recovered", "프로그램 오류 뒤 정상", _M),
+    ("app", "internal_error_repeated", "같은 처리 오류 반복", _M), ("app", "tick_stalled", "1초 처리 멈춤", _M),
+    ("app", "thread_died", "프로그램 처리 멈춤", _M),
     ("process", "targets", "장착 타겟 채움", _M),
     ("inventory", "targets_read_failed", "장착 타겟 읽기 실패", _M), ("inventory", "targets_read_ok", "장착 타겟 읽기 복구", _D),
     ("inventory", "targets_changed", "장착 타겟 바뀜", _D),

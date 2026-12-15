@@ -385,6 +385,14 @@ PARAMS: tuple = (
        desc="PLC 안전 비트(MV·인터락·히터)를 읽는 주기입니다. 기본 250 ms 면 1초에 4번 읽고, 그중 정각 회차 값을 1초 "
             "기록에 씁니다.",
        v1_default=200, note="v1 200 ms(상대 타이머)"),
+    _p("TICK_STALL_ALL_STOP_SEC", "tick", "1초 처리 멈춤 ALL STOP", "s", F, 5.0, 2.0, 30.0, safety=H, src=_V2,
+       desc="1초 기록 한 줄이 이 시간 동안 하나도 닫히지 않거나 1초 처리 스레드가 죽으면, 따로 도는 감시가 안전 규칙 상태와 관계없이 "
+            "ALL STOP 을 한 번 합니다. 1초 처리가 멈추면 안전 규칙·히터 하트비트·공정이 모두 멈추기 때문입니다.",
+       note="W-27 B — chk/watchdog.TickWatchdog(스레드 tick-watch). 기준 = TickLoop.last_row_mono. 다시 행이 닫히면 풀린다."),
+    _p("INTERNAL_ERROR_ALL_STOP_COUNT", "tick", "같은 처리 연속 오류 ALL STOP", "회", I, 3, 1, 20, safety=H, src=_V2,
+       desc="1초 처리 가운데 제어에 쓰는 호출(PLC·Ion Gauge 1초 처리, 공정, 히터, 안전 규칙)이 이 횟수만큼 이어서 프로그램 오류를 "
+            "내고 출력(파워·가스·히터·Filament)이 켜져 있으면 ALL STOP 을 한 번 합니다. 한 번 오류면 공정 중단·히터 끄기만 합니다.",
+       note="W-27 A — ChkSystem._internal_error. 성공하면 횟수를 다시 센다."),
     _p("PLC_READ_DEADLINE_MS", "tick", "PLC 읽기 마감", "ms", I, 400, 100, 900, apply=RESTART, src=_V2,
         desc="PLC 한 번 읽기(재시도 포함)가 끝나야 하는 한도로, 넘기면 그 읽기는 무응답으로 끝납니다. 1초 수집과 내부 폴링이 모두 "
              "이 한도를 쓰며, '1초 수집 마감' 이하이고 'PLC 내부 폴링 주기'의 2배 이하여야 합니다."),

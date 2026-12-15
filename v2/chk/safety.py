@@ -39,6 +39,10 @@ from v2.chk.safety_rules import Act
 
 FRESH = ("ok", "late")
 ACT = frozenset(PS.ACTIVE_STATES)
+# 정지 순서 처리기가 공정·히터 잠금을 기다리는 상한(W-27 B) — 1초 처리가 잠금을 쥔 채 멈춰도 ALL STOP 이 그 단계에서 막히지 않게.
+# 넘으면 그 단계는 LOCK_BUSY 로 실패하고 다음 단계(PLC 출력 끄기 등)로 간다. 정상이면 잠금은 바로 잡힌다.
+SEQ_LOCK_WAIT_S = 2.0
+STUCK_ROWS = 2                     # 굳은 정지 표시(stopping 은 있는데 정지 순서 스레드 없음)가 이 행 수만큼 이어지면 ALL STOP(W-27 E)
 # plc250 조치 지연 목표(사용자 결정 5-2): 조건 발생 → 조치 쓰기 도착 ≤ PLC 폴링 주기(PLC_FAST_POLL_MS) + 35 ms.
 # 최악 = 조건이 폴링이 그 값을 읽은 직후에 생긴 경우: 폴링 주기 + 3블록 읽기(약 15 ms) + 쓰기 왕복(약 13 ms) ≈ 285 ms.
 PLC250_LATENCY_EXTRA_S = 0.035
@@ -444,6 +448,8 @@ class ChkSafety:
         self.poll_eval_s: "collections.deque[float]" = collections.deque(maxlen=2400)   # plc250 평가 시각(시험: 폴링 → 조치 지연)
         self.first_done: set = set()              # S51 — 첫 정상 읽기를 본 장비(재연결 때는 다시 하지 않음)
         self.residual: List[tuple] = []           # S51 조치 기록 (장비, 코드, 조치) — 실행당 장비별 한 번뿐(늘지 않음)
+        self.engine.all_stop_fallback_steps = self.all_stop_fallback_steps
+        self._stuck_rows = 0
 
     # ── 연결 고리 ──
     def on_poll(self, poll) -> None:
@@ -460,6 +466,7 @@ class ChkSafety:
         self.first_read(v)
         self.engine.evaluate("tick", v.t, v, self.process)
         self.recover_after_comm_loss(v)
+        self.check_stuck()
         stale = self.cfg["HEATER_STALE_SEC"]
         self.locks = {b for b in DEVICE_BLOCKS
                       if v.q(b) not in ("ok", "late", "suppressed", "off") and (v.age(b) is None or v.age(b) >= stale)}
@@ -482,6 +489,27 @@ class ChkSafety:
             if r.where == name:
                 self.engine.reset_rule(r.id)
         return fired
+
+    # ── 굳은 정지 표시(W-27 E) ──
+    def check_stuck(self) -> bool:
+        """stopping 이 서 있는데 살아 있는 정지 순서 스레드가 없는 상태가 STUCK_ROWS 행 이어지면 ALL STOP + error 사건.
+        (중단을 정한 직후 스레드를 띄우기 전의 짧은 틈은 한 행 안이라 걸리지 않는다.) ALL STOP 했으면 True."""
+        if not self.engine.stuck():
+            self._stuck_rows = 0
+            return False
+        self._stuck_rows += 1
+        if self._stuck_rows < STUCK_ROWS:
+            return False
+        self._stuck_rows = 0
+        self.clear_stuck("1초 확인")
+        return True
+
+    def clear_stuck(self, why: str) -> None:
+        prev = self.engine.stopping
+        self.engine._emit(SafetyEvent("error", "stuck", "STOP_SEQUENCE_STUCK",
+                                      f"정지 표시({prev})는 있는데 정지 순서가 돌지 않음({why}) — ALL STOP 으로 정리", "error",
+                                      self.clock.wall()))
+        self.engine.all_stop()
 
     # ── S30·S34C 해제 동작 — 끊김으로 중단한 장비의 링크가 돌아오면 ──
     def recover_after_comm_loss(self, v: View) -> None:
@@ -681,6 +709,10 @@ class ChkSafety:
     def cleanup(self, items) -> None:
         self.engine._start_seq("cleanup", self.cleanup_steps(items))
 
+    def all_stop_fallback_steps(self) -> List[Step]:
+        """ALL STOP 목록을 만들다 예외가 나면 — 조건 없이 표 그대로(모두 실행)."""
+        return self._steps(SR.ALL_STOP_SEQUENCE, {}, {})
+
     def all_stop_steps(self) -> List[Step]:
         p = self.process
         was_active = bool(p.active)                     # ALL STOP 을 받은 때 공정이 돌고 있었나(v1 공정 정지 순서)
@@ -690,6 +722,26 @@ class ChkSafety:
                            {})
 
     # ── 처리기 ──
+    def _bounded(self, lock, fn, what: str) -> Optional[str]:
+        """lock 을 SEQ_LOCK_WAIT_S 까지 기다려 잡고 fn() — 못 잡으면 'LOCK_BUSY'(정지 순서를 막지 않게, W-27 B).
+        가상 시계에서도 같은 길(잡지 못하면 시계 시간으로 조금씩 기다린다 — 잠금을 쥔 쪽이 가상 시간을 기다리는 중일 수 있다)."""
+        if lock is None:
+            fn()
+            return None
+        deadline = self.clock.monotonic() + SEQ_LOCK_WAIT_S
+        while not lock.acquire(blocking=False):
+            if self.clock.monotonic() >= deadline:
+                self.engine._emit(SafetyEvent("error", "seq", "LOCK_BUSY",
+                                              f"{what}: {SEQ_LOCK_WAIT_S:g} s 안에 잠금을 잡지 못해 건너뜀 — 다음 단계로",
+                                              "error", self.clock.wall()))
+                return "LOCK_BUSY"
+            self.clock.wait_until(self.clock.monotonic() + 0.05)
+        try:
+            fn()
+        finally:
+            lock.release()
+        return None
+
     def _handlers(self) -> Dict[str, Callable]:
         plc, mfc, dc, rfp, ig, p = self.plc, self.mfc, self.dc, self.rfp, self.ig, self.process
 
@@ -698,20 +750,23 @@ class ChkSafety:
             done(None)
 
         def abort_in_seq(a, done):                    # ALL STOP 2단계 — 공정 표시만(정지 순서는 ALL STOP 이 이미 실행 중)
-            if p.active:
-                p.on_abort(a.get("reason", "ALL_STOP"))
-            elif hasattr(p, "late_stop"):              # 행 끝 정지 순서 중 — 리스트를 끝낸다(v1 csv_cancelled)
-                p.late_stop("error", a.get("reason", "ALL_STOP"))
-            done(None)
+            def mark():
+                if p.active:
+                    p.on_abort(a.get("reason", "ALL_STOP"))
+                elif hasattr(p, "late_stop"):          # 행 끝 정지 순서 중 — 리스트를 끝낸다(v1 csv_cancelled)
+                    p.late_stop("error", a.get("reason", "ALL_STOP"))
+            done(self._bounded(getattr(p, "_lock", None), mark, "공정 중단 표시"))
 
         def heater_off(a, done):
             h = self.heater
             if h is not None:                          # 공정 소유면 process_off(RUN=0·램프 원복·감속 멈춤·소유 해제), 넘긴 히터면 그 정리
-                if h.owner == "process":
-                    h.process_off()
-                elif getattr(h, "handed_over", False):
-                    h.handover_off()
-            plc.heater_run(False, on_done=_req(done))
+                def tidy():
+                    if h.owner == "process":
+                        h.process_off()
+                    elif getattr(h, "handed_over", False):
+                        h.handover_off()
+                self._bounded(getattr(h, "_lock", None), tidy, "히터 정리")
+            plc.heater_run(False, on_done=_req(done))     # 실제 끄기(RUN=0)는 잠금과 관계없이 늘 보낸다
 
         def residual(a, done):
             plc.heater_run(False)
@@ -739,8 +794,10 @@ class ChkSafety:
             "NOTIFY": notify,
             "HEATER_FORCE_OFF": heater_off,
             "HEATER_RESIDUAL_CLEAR": residual,
-            "HEATER_RECIPE_ABORT": lambda a, done: ((self.heater.recipe_abort if self.heater else p.heater_recipe_abort)(
-                a.get("reason", "")), done(None)),
+            "HEATER_RECIPE_ABORT": lambda a, done: done(self._bounded(
+                getattr(self.heater, "_lock", None),
+                lambda: (self.heater.recipe_abort if self.heater else p.heater_recipe_abort)(a.get("reason", "")),
+                "히터 레시피 중단")),
             "HEATER_GAS_HOLD": lambda a, done: ((self.heater.gas_hold if self.heater else p.heater_gas_hold)(), done(None)),
             "DC_SAFE_OFF": lambda a, done: dc.output_off_confirmed(on_done=_seq(done)),
             "RFP_SAFE_OFF": lambda a, done: (rfp.rf_off_confirmed(on_done=_req(done)) if self.cfg.get("RFPULSE_ENABLED", True)

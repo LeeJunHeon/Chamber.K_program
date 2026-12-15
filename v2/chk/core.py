@@ -125,8 +125,7 @@ class ChkCore:
         if not self.writes_allowed and kind not in NO_DEVICE_WRITE:
             return "BENCH_READ_ONLY"
         if kind == "PROCESS_STOP":
-            p.stop()
-            return None
+            return p.stop()                               # 정지 순서를 시작하지 못하면 사유(W-27 E)
         if kind == "ALL_STOP":
             self.safety.all_stop()
             return None
@@ -178,7 +177,7 @@ class ChkCore:
                 return self._why(p, lambda: p.resume(int(a["revision"]), by=by, source=src))
             return self._why(p, lambda: p.edit(int(a["revision"]), a["blocks"], by=by, source=src))
         if kind == "RECIPE_START":
-            return p.start_recipe()
+            return self._why(p, p.start_recipe)               # 다시 검사 거부의 이유 문구도(W-27 F)
         if kind in ("MANUAL_BLOCK", "MANUAL_END"):
             if not hasattr(p, "manual_block"):
                 return "UNKNOWN_COMMAND"

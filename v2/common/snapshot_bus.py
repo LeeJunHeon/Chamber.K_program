@@ -202,38 +202,83 @@ class SnapshotBus:
 
 
 class TickLoop:
-    """시계 → tick → 묶기 → 받는 곳(sink). 놓친 tick·jitter 를 모은다."""
+    """시계 → tick → 묶기 → 받는 곳(sink). 놓친 tick·jitter 를 모은다.
+
+    W-27 A — on_error(어디서, 예외)를 주면 읽기 보내기·tick 훅·extra·행 닫기·sink 를 하나씩 따로 보호한다: 예외는 on_error 로 넘기고
+    다음 호출을 계속한다(예전에는 예외 하나가 run 을 끝내 안전 규칙·히터 하트비트·공정이 모두 멈췄다). extra 가 실패하면 그 행은
+    공정 값 없이 닫고, 행을 닫지 못하면 그 tick 은 sink 를 부르지 않는다(행 수가 늘지 않아 감시 스레드가 멈춤으로 본다).
+    on_error 가 없으면 예전처럼 예외를 그대로 낸다.
+    active = run 이 도는 중(정상 끝·stop 에서만 거짓 — 예외로 빠져나가면 참으로 남아 감시가 멈춤으로 본다).
+    last_row_mono = 마지막 행을 닫은 시각(감시 스레드가 본다)."""
 
     def __init__(self, clock, bus: SnapshotBus, sinks: Sequence[Callable[[Dict[str, Any]], None]] = (),
                  extra_fn: Optional[Callable[[Tick], Dict[str, Any]]] = None, period: float = 1.0,
-                 tick_hooks: Sequence[Callable[[Tick], None]] = ()) -> None:
+                 tick_hooks: Sequence[Callable[[Tick], None]] = (),
+                 on_error: Optional[Callable[[str, BaseException], None]] = None,
+                 on_ok: Optional[Callable[[str], None]] = None) -> None:
         self.clock = clock
         self.bus = bus
         self.sinks = list(sinks)
         self.tick_hooks = list(tick_hooks)      # 읽기를 보낸 직후 tick 으로 부른다(하트비트·CURR 쓰기 예약 등)
         self.extra_fn = extra_fn
+        self.on_error = on_error
+        self.on_ok = on_ok                      # 성공한 호출(연속 실패를 끝낼 때)
         self.scheduler = TickScheduler(clock, period)
         self.jitters: "collections.deque[float]" = collections.deque(maxlen=STATS_KEEP)
         self.close_lags: "collections.deque[float]" = collections.deque(maxlen=STATS_KEEP)   # 행을 닫은 시각 − tick 시각(ms)
         self.missed = 0
         self.rows = 0
+        self.active = False
+        self.last_row_mono: Optional[float] = None
         self._stop = False
 
     def stop(self) -> None:
         self._stop = True
 
+    @staticmethod
+    def name_of(fn: Callable) -> str:
+        return getattr(fn, "where", None) or getattr(fn, "__qualname__", None) or repr(fn)
+
+    def _call(self, where: str, fn: Callable, *a) -> tuple:
+        """(성공, 결과). on_error 가 있으면 예외를 넘기고 (False, None)."""
+        if self.on_error is None:
+            return True, fn(*a)
+        try:
+            r = fn(*a)
+        except Exception as e:
+            try:
+                self.on_error(where, e)
+            except Exception:
+                pass                                         # 오류 처리의 실패가 루프를 멈추지 않게
+            return False, None
+        if self.on_ok is not None:
+            try:
+                self.on_ok(where)
+            except Exception:
+                pass
+        return True, r
+
     def run(self, count: Optional[int] = None) -> None:
         n = 0
+        self.active = True
+        self.last_row_mono = self.clock.monotonic()
         while not self._stop and (count is None or n < count):
             t = self.scheduler.next_tick()
             self.jitters.append(t.jitter_ms)
             self.missed += t.skipped
-            self.bus.begin(t)
-            for h in self.tick_hooks:
-                h(t)
-            row = self.bus.close(t, self.extra_fn(t) if self.extra_fn else None)
+            self._call("bus.begin", self.bus.begin, t)
+            for h in list(self.tick_hooks):
+                self._call(self.name_of(h), h, t)
+            extra = None
+            if self.extra_fn:
+                ok, extra = self._call("extra", self.extra_fn, t)
+            ok, row = self._call("bus.close", self.bus.close, t, extra)
             self.close_lags.append((self.clock.monotonic() - t.t_mono) * 1000.0)
-            for s in self.sinks:
-                s(row)
-            self.rows += 1
             n += 1
+            if not ok:
+                continue
+            for s in list(self.sinks):
+                self._call(self.name_of(s), s, row)
+            self.rows += 1
+            self.last_row_mono = self.clock.monotonic()
+        self.active = False

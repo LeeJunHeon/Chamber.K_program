@@ -203,6 +203,8 @@ class MessageHub:
         elif name == "HeaterEvent":
             self._event(e.level or "info", e.code or e.kind.upper(), None, e.detail,
                         {"source": "heater", "kind": e.kind, "data": e.data})
+        elif name == "SystemEvent":                  # 프로그램 자체(W-27 — 1초 처리 오류·멈춤·스레드 죽음)
+            self._event(e.level or "error", e.code, None, e.detail, {"source": "app", "kind": e.kind, "data": e.data or None})
         else:
             reason = getattr(e, "reason", None)
             dev = getattr(e, "device", None) or name.replace("Event", "").lower()

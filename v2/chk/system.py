@@ -10,12 +10,22 @@
 - 내부 이벤트(ProcEvent·SafetyEvent·HeaterEvent·드라이버)는 events(링 버퍼)·기록·MessageHub 로.
 - 기록은 data_dir, NAS 사본은 모드 정책(nas_copy)이 켜고 NAS_COPY_DIR 이 있을 때만.
 - 설정(ConfigApply): ConfigStore + 모든 구성 요소가 같이 보는 cfg 사전. live 키는 공정 잠금 아래 그 자리에서,
-  idle 키는 idle 이 되면(tick 마다 확인), restart 키는 재시작 때. 결과는 config_ack 메시지.
+  idle 키는 idle 이 되면(tick 마다 확인), restart 키는 재시작 때. 결과는 config_ack 메시지. 적용 뒤 적재된 레시피를
+  다시 검사한다(W-27 F — 맞지 않으면 경고, 시작은 거부).
+- 1초 처리 보호(W-27 A): 1초 루프의 각 호출(읽기 보내기·tick 훅·extra·행 닫기·sink)과 행 처리의 각 호출을 따로 보호 —
+  예외는 traceback 을 로그 파일(로거 chk)·기록(INTERNAL_ERROR, 어디서·파일:줄)에 남기고 웹에 error 사건(source app)을 보낸 뒤
+  다음 호출을 계속한다. 제어에 직결된 호출(CONTROL_CALLS)이 실패하면 공정 중이면 공정 중단(PROGRAM_INTERNAL_ERROR),
+  히터 레시피·히터 운전 중이면 히터를 끈다. 같은 호출이 INTERNAL_ERROR_ALL_STOP_COUNT 번 이어서 실패하고 출력이 켜져 있으면 ALL STOP.
+  같은 곳의 반복 오류는 처음·ALL STOP 판정·REPORT_EVERY 번마다만 알린다(성공하면 회복 사건 한 번).
+- 감시(W-27 B·C): watchdog.TickWatchdog — 1초 기록이 TICK_STALL_ALL_STOP_SEC 동안 닫히지 않거나 tick 스레드가 죽으면 ALL STOP.
+  처리하지 않은 스레드 예외(watchdog.install_excepthooks — app)는 thread_died — tick·safety-* 이면 ALL STOP.
 """
 from __future__ import annotations
 
 import collections
-from dataclasses import dataclass
+import logging
+import threading
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
@@ -24,6 +34,7 @@ from v2.common.config_store import ApplyResult, ConfigStore
 from v2.common.mode import RunMode, policy
 from v2.common.paramdef import schema_hash
 from v2.common.recorder import Recorder
+from v2.common.safety_engine import Act, exc_where
 from v2.common.snapshot_bus import SnapshotBus, Source as BusSource, TickLoop, iso_local
 from v2.common.transport import SerialSettings, SerialTransport, Transport
 from v2.common.worker import Worker
@@ -42,6 +53,7 @@ from v2.chk.hub import MessageHub
 from v2.chk.process_engine import ProcessEngine
 from v2.chk.recipe_copy import RecipeCopy
 from v2.chk.safety import ChkSafety, SimpleProcess, View
+from v2.chk.watchdog import TickWatchdog
 
 DEVICES = ("plc", "mfc", "dc", "rfpulse", "ig")
 ENABLE_KEY = {"rfpulse": "RFPULSE_ENABLED", "ig": "IG_ENABLED"}
@@ -49,6 +61,25 @@ STREAK = {"plc": "PLC_FAIL_STREAK", "mfc": "MFC_FAIL_STREAK", "dc": "DC_FAIL_STR
           "rfpulse": "RFPULSE_FAIL_STREAK", "ig": "IG_FAIL_STREAK"}
 PARITY_CHAR = {"none": "N", "odd": "O", "even": "E"}      # 설정 글자 → pyserial
 EVENTS_KEEP = 20000                # 최근 내부 이벤트(링 버퍼) — 시험 하니스 기본
+
+# 제어에 직결된 호출(W-27 A) — 실패하면 공정 중단·히터 끄기, 이어서 실패하면 ALL STOP
+CONTROL_CALLS = frozenset({"plc.on_tick", "ig.on_tick", "process.on_tick_start", "process.on_row", "heater.on_tick",
+                           "safety.on_row", "row.view", "bus.begin", "bus.close", "safety.on_poll", "heater.on_poll"})
+REPORT_EVERY = 60                  # 같은 곳이 이어서 실패하면 이 횟수마다 한 번 더 알린다(처음·ALL STOP 판정은 늘)
+PROGRAM_INTERNAL_ERROR = "PROGRAM_INTERNAL_ERROR"
+STOP_THREADS = ("tick",)           # 죽으면 ALL STOP 하는 스레드(이 이름 또는 safety- 로 시작)
+log = logging.getLogger("chk")
+
+
+@dataclass
+class SystemEvent:
+    """프로그램 자체의 사건(W-27) — 웹 source "app"."""
+    kind: str                  # internal_error · internal_recovered · internal_error_repeated · tick_stalled · thread_died
+    code: str
+    detail: str
+    level: str = "error"
+    data: Dict[str, Any] = field(default_factory=dict)
+    device: str = "app"
 
 
 @dataclass(frozen=True)
@@ -105,13 +136,19 @@ class ConfigApply:
     """
 
     def __init__(self, store: ConfigStore, cfg: Dict[str, Any], busy: Callable[[], bool], lock,
-                 on_ack: Callable[[dict], None]) -> None:
+                 on_ack: Callable[[dict], None], on_applied: Optional[Callable[[list], None]] = None) -> None:
         self.store, self.cfg, self.busy, self.lock, self.on_ack = store, cfg, busy, lock, on_ack
+        self.on_applied = on_applied                  # 적용한 키 → (W-27 F 적재 레시피 다시 검사)
 
     def _push(self, keys) -> None:
         with self.lock:                                   # 공정 잠금 아래 그 자리에서(모든 구성 요소가 같은 사전을 본다)
             for k in keys:
                 self.cfg[k] = self.store.values[k]
+        if keys and self.on_applied is not None:
+            try:
+                self.on_applied(list(keys))
+            except Exception as e:
+                log.exception("설정 적용 뒤 처리 실패: %r", e)
 
     def _ack(self, res: ApplyResult, by: str) -> dict:
         d = {"version": res.version, "status": res.status, "reasonCode": res.reason, "errors": list(res.errors),
@@ -224,7 +261,7 @@ class ChkSystem:
         if store is not None and not store.values:
             store.load()
         self.config = (ConfigApply(store, c, self.busy, getattr(self.process, "_lock", None) or _NullLock(),
-                                   self.hub.config_ack) if store is not None else None)
+                                   self.hub.config_ack, on_applied=self._config_applied) if store is not None else None)
         self.recipe_copy = RecipeCopy(Path(data_dir))   # 웹 레시피 사본(W-22 F) — 웹 연결이 채우고 노트북이 고른다
         self.core = ChkCore(c, self.process, self.heater, self.safety, self.plc, self.ig, self.links,
                             on_result=self.hub.cmd_result, config=self.config, writes_allowed=wr, mfc=self.mfc,
@@ -233,11 +270,24 @@ class ChkSystem:
         self.targets = None                      # app 이 재고관리 읽기를 붙이면(targets.TargetReader) — state.targets(W-22 G)
         if hasattr(self.process, "targets"):
             self.process.targets = lambda: self.targets.mounted if self.targets is not None else None
-        self.plc.fast_listeners.append(self.safety.on_poll)
-        self.plc.fast_listeners.append(self.heater.on_poll)
+        # PLC 250 ms 폴링 직후(PLC worker 스레드) — 각각 보호(W-27 A): 안전 규칙 plc250·히터 폴링 값
+        self.plc.fast_listeners.append(lambda poll: self._guarded("safety.on_poll", self.safety.on_poll, poll))
+        self.plc.fast_listeners.append(lambda poll: self._guarded("heater.on_poll", self.heater.on_poll, poll))
         self._scenario_hook = scenario_hook
-        self.loop = TickLoop(clock, self.bus, [self.recorder.put_row, self.safety.on_row, self._on_row],
-                             tick_hooks=[self._tick], extra_fn=self._extra)
+        # 1초 처리 보호(W-27 A) — 오류 횟수(같은 곳 연속)·알림 표시
+        self._err_lock = threading.Lock()
+        self._err_streak: Dict[str, int] = {}
+        self._err_total: Dict[str, int] = {}
+        self._err_acted: Dict[str, set] = {}          # 이번 연속 실패에서 한 조치(heater·all_stop)
+        self.safety.engine.on_internal_error = lambda where, e: self._internal_error(where, e)
+        g = self._guarded
+        self.loop = TickLoop(clock, self.bus, [_named("recorder.put_row", lambda row: g("recorder.put_row", self.recorder.put_row, row)),
+                                               _named("safety.on_row", lambda row: g("safety.on_row", self.safety.on_row, row)),
+                                               _named("system.on_row", self._on_row)],
+                             tick_hooks=[_named("system.tick", self._tick)], extra_fn=self._extra,
+                             on_error=self._internal_error, on_ok=self._call_ok)
+        self.watchdog = TickWatchdog(self)
+        self.tick_thread: Optional[threading.Thread] = None
         self._apply_retention(rt)
         self.started = False
 
@@ -275,31 +325,152 @@ class ChkSystem:
 
     # ── 1초 행 ──
     def _on_row(self, row) -> None:
-        v = View.from_row(row)
-        self.heater.on_tick(v)
-        if hasattr(self.process, "on_row"):
-            self.process.on_row(v)
+        ok, v = self._guarded("row.view", View.from_row, row)
+        if ok:
+            self._guarded("heater.on_tick", lambda: self.heater.on_tick(v))
+            if hasattr(self.process, "on_row"):
+                self._guarded("process.on_row", lambda: self.process.on_row(v))
         if self.config is not None:
-            try:
-                self.config.tick()
-            except Exception as e:
-                self._dispatch_error("config", e)
-        self.hub.on_row(row)
+            self._guarded("config.tick", lambda: self.config.tick())
+        self._guarded("hub.on_row", lambda: self.hub.on_row(row))
 
     def _extra(self, t) -> dict:
-        out = {"heater.hold": self.heater.hold_label}
-        out.update(self.heater.casc_fields())
+        out: Dict[str, Any] = {}
+
+        def heater_fields():
+            out["heater.hold"] = self.heater.hold_label
+            out.update(self.heater.casc_fields())
+        self._guarded("extra.heater", heater_fields)
         if hasattr(self.process, "snapshot_fields"):
-            out.update(self.process.snapshot_fields())
+            self._guarded("extra.process", lambda: out.update(self.process.snapshot_fields()))
         return out
 
     def _tick(self, t) -> None:
-        self.plc.on_tick(t)
-        self.ig.on_tick(t)
+        self._guarded("plc.on_tick", lambda: self.plc.on_tick(t))
+        self._guarded("ig.on_tick", lambda: self.ig.on_tick(t))
         if hasattr(self.process, "on_tick_start"):
-            self.process.on_tick_start(t)
+            self._guarded("process.on_tick_start", lambda: self.process.on_tick_start(t))
         if self._scenario_hook is not None:
-            self._scenario_hook(t)
+            self._guarded("scenario", lambda: self._scenario_hook(t))
+
+    # ── 1초 처리 보호(W-27 A) ──
+    def _guarded(self, where: str, fn: Callable, *a) -> tuple:
+        """(성공, 결과) — 예외는 _internal_error 로, 성공은 연속 실패를 끝낸다."""
+        try:
+            r = fn(*a)
+        except Exception as e:
+            self._internal_error(where, e)
+            return False, None
+        if self._err_streak.get(where):
+            self._internal_ok(where)
+        return True, r
+
+    def _call_ok(self, where: str) -> None:
+        if self._err_streak.get(where):
+            self._internal_ok(where)
+
+    def _sysev(self, kind: str, code: str, detail: str, level: str = "error", **data) -> None:
+        e = SystemEvent(kind, code, detail, level, data)
+        self.events.append(e)
+        if self.recorder is not None:
+            try:
+                self.recorder.put_event(iso_local(self.clock.wall()), level, code, data.get("where") or data.get("thread")
+                                        or "program", detail)
+            except Exception:
+                pass
+        self._hub(e)
+
+    def _internal_ok(self, where: str) -> None:
+        with self._err_lock:
+            n = self._err_streak.pop(where, 0)
+            self._err_acted.pop(where, None)
+        if n:
+            self._sysev("internal_recovered", "INTERNAL_ERROR_RECOVERED", f"{where} 오류가 {n}번 이어진 뒤 다시 정상", "info",
+                        where=where, count=n)
+
+    def _internal_error(self, where: str, e: BaseException) -> None:
+        """예외 한 건 — 로그 파일(traceback)·기록·웹 error 사건(같은 곳 반복은 줄여서), 제어 호출이면 조치."""
+        with self._err_lock:
+            n = self._err_streak[where] = self._err_streak.get(where, 0) + 1
+            self._err_total[where] = self._err_total.get(where, 0) + 1
+        f, ln = exc_where(e)
+        lim = int(self.cfg.get("INTERNAL_ERROR_ALL_STOP_COUNT", 3) or 3)
+        if n == 1 or n % REPORT_EVERY == 0:
+            log.error("프로그램 오류 — %s (%d번째 이어서): %s: %s", where, n, type(e).__name__, e, exc_info=e)
+            self._sysev("internal_error", "INTERNAL_ERROR",
+                        f"{where} 에서 프로그램 오류 {type(e).__name__}: {e} ({f}:{ln})" + (f" — {n}번째 이어서" if n > 1 else ""),
+                        "error", where=where, file=f, line=ln, count=n, exc=type(e).__name__)
+        if where in CONTROL_CALLS:
+            self._control_failed(where, n, lim)
+
+    def _control_failed(self, where: str, n: int, lim: int) -> None:
+        p, eng, h = self.process, self.safety.engine, self.heater
+        acted = self._err_acted.setdefault(where, set())
+        if getattr(p, "active", False) and eng.stopping is None:
+            eng.abort(PROGRAM_INTERNAL_ERROR, rule="program")          # 공정 중단(정지 순서)
+        try:
+            heater_on = bool(h.recipe_running) or bool(self.plc.last is not None and self.plc.last.values.get("heater.run"))
+        except Exception:
+            heater_on = True                                              # 모르면 끈다
+        if heater_on and "heater" not in acted:
+            acted.add("heater")
+            if getattr(h, "recipe_running", False):
+                self._guarded("heater.recipe_abort", lambda: h.recipe_abort(PROGRAM_INTERNAL_ERROR))
+            self._guarded("heater.force_off", lambda: eng._do(Act("HEATER_FORCE_OFF"), "program", self.clock.wall()))
+        if n >= lim and "all_stop" not in acted and self.outputs_on():
+            acted.add("all_stop")
+            self._sysev("internal_error_repeated", "INTERNAL_ERROR_REPEATED",
+                        f"{where} 가 {n}번 이어서 프로그램 오류 — 출력이 켜져 있어 ALL STOP", "error", where=where, count=n)
+            self.safety.all_stop()
+
+    def outputs_on(self) -> bool:
+        """켜졌을 수 있는 출력(파워·가스·히터·필라멘트·RF 허용)이 있나 — 공정·정지 순서 중이면 참. 펌프·밸브(MV)는 세지 않는다."""
+        p = self.process
+        try:
+            if getattr(p, "active", False) or p.state == "STOPPING" or self.safety.engine.stopping:
+                return True
+            h = self.heater
+            if h.recipe_running or h.atm.is_active():
+                return True
+            last = self.plc.last.values if self.plc.last is not None else {}
+            if last.get("heater.run") or (last.get("rf.dac") or 0) > 0 or last.get("rf.dac_enable"):
+                return True
+            if last.get("plc.ar_valve") or last.get("plc.o2_valve"):
+                return True
+            if getattr(self.dc, "maybe_on", False) or getattr(self.rfp, "maybe_on", False):
+                return True
+            bits = getattr(self.mfc, "onoff_bits", None)
+            if isinstance(bits, str) and "1" in bits[:2]:
+                return True
+            ig = getattr(self.ig, "last", None)
+            if ig is not None and getattr(ig, "filament", False):
+                return True
+        except Exception:
+            return True                                                   # 모르면 켜진 것으로
+        return False
+
+    def tick_stalled(self, why: str) -> None:
+        """감시(W-27 B) — 1초 처리 멈춤·스레드 죽음: 안전 규칙 상태와 관계없이 ALL STOP 한 번."""
+        log.error("1초 처리 멈춤 — %s — ALL STOP", why)
+        self._sysev("tick_stalled", "TICK_STALLED", f"{why} — ALL STOP", "error", rows=self.loop.rows)
+        self.safety.all_stop()
+
+    def thread_died(self, name: str, exc: Optional[BaseException]) -> None:
+        """처리하지 않은 스레드 예외(W-27 C — watchdog.install_excepthooks). tick·safety-* 이면 ALL STOP."""
+        f, ln = exc_where(exc) if exc is not None else ("", 0)
+        stop = name in STOP_THREADS or name.startswith("safety-")
+        self._sysev("thread_died", "THREAD_DIED",
+                    f"스레드 {name} 가 처리하지 않은 예외로 끝남 {type(exc).__name__}: {exc} ({f}:{ln})"
+                    + (" — ALL STOP" if stop else ""), "error", thread=name, file=f, line=ln)
+        if stop:
+            if name == "tick":
+                self.watchdog._fired = True                               # 감시가 같은 일로 한 번 더 하지 않게
+            self.safety.all_stop()
+
+    def _config_applied(self, keys) -> None:
+        recheck = getattr(self.process, "recheck_loaded", None)
+        if recheck is not None:
+            recheck()
 
     # ── 내부 이벤트 → 링 버퍼·기록·장비 메시지 ──
     def _dispatch_error(self, where: str, e: Exception) -> None:
@@ -354,11 +525,19 @@ class ChkSystem:
                 if self.enabled[k]:                  # 설정에서 꺼진 장비는 포트를 열지 않는다
                     x.start()
             self.fast.start()
+            self.watchdog.start()                    # 1초 처리 감시(W-27 B) — 루프가 돌 때만 본다
         self.started = True
         return self.clock.wait_until(self.clock.monotonic() + ready_timeout_s,
                                      lambda: all(x.ready for k, x in self.workers.items() if self.enabled[k]))
 
+    def start_tick(self) -> threading.Thread:
+        """1초 처리 스레드(이름 tick) — 감시가 살아 있는지도 본다(app 이 쓰는 길)."""
+        self.tick_thread = self.clock.start_thread(self.loop.run, "tick")
+        self.watchdog.thread = self.tick_thread
+        return self.tick_thread
+
     def stop(self) -> None:
+        self.watchdog.stop()
         self.loop.stop()
         self.fast.stop()
         for k, x in self.workers.items():
@@ -370,6 +549,14 @@ class ChkSystem:
     def command(self, kind: str, args: Optional[dict] = None, source: Source = Source.WEB, cid: Any = None,
                 by: Optional[str] = None):
         return self.core.command(kind, args, source=source, cid=cid, by=by)
+
+
+def _named(where: str, fn: Callable) -> Callable:
+    """1초 루프가 오류를 알릴 때 쓰는 이름(TickLoop.name_of)."""
+    def f(*a):
+        return fn(*a)
+    f.where = where
+    return f
 
 
 class _NullLock:
