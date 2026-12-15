@@ -11,7 +11,7 @@ from v2.chk import params as P
 from v2.chk import safety_rules as SR
 from v2.chk import web_schema as W
 
-PINNED = (27, "4749bc474e1e3a55baf45a586dda3acff98814b02ec8b7c5df1ea6fce03c748c")
+PINNED = (28, "f092ed1b9e5d7fe323d2c1f2148fc0f13e3512a495b3078ac47ea63220862965")   # W-29: RECORDER_RECOVER_SEC·RECORDER_FAILED·RECORDER_RECOVERED
 TOP = ["version", "hash", "paramSchemaHash", "configVersion", "overriddenKeys", "params", "crossRules", "dropped", "commands", "preconditions",
        "reasons", "plcButtons", "recipe", "blocks", "manual", "devParams", "adjust", "stopSequence", "allStopSequence", "states", "events",
        "eventKinds", "eventSources", "paramGroups", "snapshot"]

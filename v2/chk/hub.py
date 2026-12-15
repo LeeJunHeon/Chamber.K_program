@@ -284,7 +284,8 @@ class MessageHub:
                 "stopping": s.safety.engine.stopping,
                 "devParams": self.dev_params(),
                 "targets": self.targets(), "recipeCopy": rc.state() if (rc := getattr(s, "recipe_copy", None)) is not None else None,
-                "uplink": up.status() if (up := getattr(s, "uplink", None)) is not None else {"enabled": False}}
+                "uplink": up.status() if (up := getattr(s, "uplink", None)) is not None else {"enabled": False},
+                "recorder": s.recorder_state() if hasattr(s, "recorder_state") else None}
 
     def targets(self) -> Optional[dict]:
         """장착 타겟(W-22 G) — 재고관리 읽기가 없으면 None(꺼짐·sim)."""

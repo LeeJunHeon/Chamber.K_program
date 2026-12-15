@@ -75,10 +75,22 @@ def test_fs_read_and_scaling():
 
 
 def test_fs_fallback_to_params():
+    # W-29 M 로 바뀜: 예전에는 모든 응답이 깨진(garbage) 연결도 설정값 FS 로 '연결됨'이었다. 이제 유효한 응답이
+    # 하나도 없으면 연결 실패로 끊고 재연결한다. FS 질의(R70·R71)만 깨지고 다른 응답은 정상일 때 설정값으로 가는지를 본다
+    sim = MfcSim()
+    sim.canned["R70"] = ["W1####"]
+    sim.canned["R71"] = ["W2####"]
+    r = Rig(sim=sim, cfg={"MFC_AR_FS_SCCM": 100.0, "MFC_O2_FS_SCCM": 100.0})
+    assert r.d.fs_source == "param" and "fs_not_100" not in r.kinds()
+    r.done()
+
+
+def test_all_garbage_connect_reconnects():
+    # W-29 M: 연결 초기화 응답이 모두 깨지면 연결 실패(받은 바이트가 있어 바로 끊음) → 응답이 돌아오면 다시 연결해 R70·R71
     sim = MfcSim()
     sim.add_fault("garbage", 0.0, 1.0)
     r = Rig(sim=sim, cfg={"MFC_AR_FS_SCCM": 100.0, "MFC_O2_FS_SCCM": 100.0})
-    assert r.d.fs_source == "param" and "fs_not_100" not in r.kinds()
+    assert r.w.ready and r.d.fs_source == "R70/R71"
     r.done()
 
 

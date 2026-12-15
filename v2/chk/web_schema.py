@@ -117,6 +117,8 @@
                 버전 27(W-28): 끄기 보장 — 새 설정 RFPULSE_OFF_RETRY_SEC·RFPULSE_OFF_DEADLINE_SEC, 사유 IG_RECOVERED_SAFE,
                 사건 종류 rfp off_unverified·off_retry_stop, HEATER_STOP·HEATER_RECIPE_STOP 조건에서 PLC_LINK_UP 을 뺌
                 (PLC 끊김에도 받는다), 정지 순서 4·5단계 조건 문구(행이 쓰거나 켜졌을 수 있으면)
+                버전 28(W-29): 기록 상태 — 새 설정 RECORDER_RECOVER_SEC, 사유 RECORDER_FAILED·RECORDER_RECOVERED,
+                사건 종류 app recorder_failed(warn)·recorder_recovered(info), state.recorder {ok, writeErrors, dropped, lastError}
   crossRules    키 사이 규칙 설명 · dropped v2 에서 뺀 v1 키
   commands      명령(종류·경로·역할·허용 상태·조건·인자·benchOk) · preconditions · reasons(사유 코드) · plcButtons.
                 benchOk = bench(장비 쓰기 금지)에서도 받는 명령 — false 인 명령은 bench 에서 BENCH_READ_ONLY 로 거부된다
@@ -155,7 +157,7 @@ from v2.chk import recipe as RC
 from v2.chk import safety_rules as SR
 from v2.chk import snapshot_fields as SF
 
-EXPORT_VERSION = 27
+EXPORT_VERSION = 28
 
 # 웹이 받는 공정 기록 이벤트(ProcEvent kind → data 키) — 웹 단계에서 그대로 event·run_* 메시지로 올린다
 EVENTS: tuple = (
@@ -212,6 +214,7 @@ EVENT_LABEL: Dict[tuple, str] = {
     ("app", "internal_error"): "프로그램 오류", ("app", "internal_recovered"): "프로그램 오류 뒤 정상",
     ("app", "internal_error_repeated"): "같은 처리 오류 반복", ("app", "tick_stalled"): "1초 처리 멈춤",
     ("app", "thread_died"): "프로그램 처리 멈춤",
+    ("app", "recorder_failed"): "기록 저장 실패", ("app", "recorder_recovered"): "기록 저장 복구",
     ("process", "targets"): "장착 타겟 채움", ("inventory", "targets_read_failed"): "장착 타겟 읽기 실패",
     ("inventory", "targets_read_ok"): "장착 타겟 읽기 복구", ("inventory", "targets_changed"): "장착 타겟 바뀜",
     ("dc", "identity"): "장비 확인", ("dc", "syst_err"): "장비 자체 오류 기록", ("dc", "last_state"): "전원 복귀 때 출력 설정",
@@ -303,6 +306,8 @@ EVENT_DESC: Dict[tuple, str] = {
     ("app", "internal_error_repeated"): "같은 처리가 이어서 오류를 내 켜진 출력을 ALL STOP 으로 모두 껐습니다.",
     ("app", "tick_stalled"): "1초 처리가 멈춰 안전 확인을 할 수 없어 ALL STOP 으로 모두 껐습니다. 프로그램을 다시 시작하세요.",
     ("app", "thread_died"): "프로그램 처리 하나가 오류로 끝났습니다. 1초 처리나 정지 순서면 ALL STOP 으로 모두 껐습니다.",
+    ("app", "recorder_failed"): "노트북 기록 파일에 저장하지 못하고 있습니다. 제어는 그대로이며, 노트북 저장 공간과 기록 폴더를 확인하세요.",
+    ("app", "recorder_recovered"): "노트북 기록 파일에 다시 저장합니다. 실패한 동안의 기록은 빠져 있습니다.",
     ("inventory", "targets_read_failed"): "재고관리에서 장착 타겟을 읽지 못했습니다. 공정은 그대로 진행합니다.",
     ("inventory", "targets_read_ok"): "재고관리에서 장착 타겟을 다시 읽었습니다.",
     ("inventory", "targets_changed"): "재고관리의 Gun1·Gun2 장착 타겟이 바뀌었습니다.",
@@ -425,6 +430,7 @@ EVENT_KINDS: tuple = (
     ("app", "internal_error", "프로그램 오류", _M), ("app", "internal_recovered", "프로그램 오류 뒤 정상", _M),
     ("app", "internal_error_repeated", "같은 처리 오류 반복", _M), ("app", "tick_stalled", "1초 처리 멈춤", _M),
     ("app", "thread_died", "프로그램 처리 멈춤", _M),
+    ("app", "recorder_failed", "기록 저장 실패", _M), ("app", "recorder_recovered", "기록 저장 복구", _M),
     ("process", "targets", "장착 타겟 채움", _M),
     ("inventory", "targets_read_failed", "장착 타겟 읽기 실패", _M), ("inventory", "targets_read_ok", "장착 타겟 읽기 복구", _D),
     ("inventory", "targets_changed", "장착 타겟 바뀜", _D),

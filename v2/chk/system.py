@@ -279,7 +279,11 @@ class ChkSystem:
         self._err_streak: Dict[str, int] = {}
         self._err_total: Dict[str, int] = {}
         self._err_acted: Dict[str, set] = {}          # 이번 연속 실패에서 한 조치(heater·all_stop)
+        self._rec = {"bad": False, "w": 0, "d": 0, "w0": 0, "d0": 0, "last_bad": 0.0, "written": 0}   # 기록 상태(W-29 L)
         self.safety.engine.on_internal_error = lambda where, e: self._internal_error(where, e)
+        # 삼키던 예외(W-29 N) — 듣는 쪽·사건 전달·명령 처리: traceback 로그 + error 사건(같은 곳은 처음·REPORT_EVERY 번마다)
+        for obj in (self.dc, self.core, self.heater, self.safety.engine, self.process):
+            obj.on_error = self._soft_error
         g = self._guarded
         self.loop = TickLoop(clock, self.bus, [_named("recorder.put_row", lambda row: g("recorder.put_row", self.recorder.put_row, row)),
                                                _named("safety.on_row", lambda row: g("safety.on_row", self.safety.on_row, row)),
@@ -332,7 +336,38 @@ class ChkSystem:
                 self._guarded("process.on_row", lambda: self.process.on_row(v))
         if self.config is not None:
             self._guarded("config.tick", lambda: self.config.tick())
+        self._guarded("recorder.check", self._recorder_check)
         self._guarded("hub.on_row", lambda: self.hub.on_row(row))
+
+    # ── 기록 상태(W-29 L) ──
+    def _recorder_check(self) -> None:
+        """새 쓰기 실패·버림 → 경고 사건 한 번. RECORDER_RECOVER_SEC 동안 새 문제 없이 다시 쓰이면 복구 사건 한 번."""
+        rec, now = self.recorder, self.clock.monotonic()
+        w, d = rec.write_errors, rec.dropped
+        h = self._rec
+        if w > h["w"] or d > h["d"]:
+            new_w, new_d = w - h["w"], d - h["d"]
+            h.update(w=w, d=d, last_bad=now, written=rec.written)
+            if not h["bad"]:
+                h.update(bad=True, w0=w - new_w, d0=d - new_d)
+                parts = ([f"쓰기 실패 {new_w}건({rec.last_error})"] if new_w else []) + \
+                        ([f"대기열이 가득 차 {new_d}건 버림"] if new_d else [])
+                self._sysev("recorder_failed", "RECORDER_FAILED",
+                            f"기록 저장 실패. {', '.join(parts)}. 제어는 그대로, 다시 저장되면 알림", "warn",
+                            where="recorder", write_errors=w, dropped=d, error=rec.last_error)
+            return
+        hold = float(self.cfg.get("RECORDER_RECOVER_SEC", 10.0) or 10.0)
+        if h["bad"] and now - h["last_bad"] >= hold and rec.written > h["written"]:
+            h["bad"] = False
+            self._sysev("recorder_recovered", "RECORDER_RECOVERED",
+                        f"기록 다시 저장됨. 그동안 쓰기 실패 {w - h['w0']}건, 버림 {d - h['d0']}건", "info",
+                        where="recorder", write_errors=w, dropped=d)
+
+    def recorder_state(self) -> dict:
+        """state.recorder(W-29 L) — ok 거짓이면 기록이 저장되지 않는 중."""
+        rec = self.recorder
+        return {"ok": not self._rec["bad"], "writeErrors": rec.write_errors, "dropped": rec.dropped,
+                "lastError": rec.last_error or None}
 
     def _extra(self, t) -> dict:
         out: Dict[str, Any] = {}
@@ -402,6 +437,17 @@ class ChkSystem:
                         "error", where=where, file=f, line=ln, count=n, exc=type(e).__name__)
         if where in CONTROL_CALLS:
             self._control_failed(where, n, lim)
+
+    def _soft_error(self, where: str, e: BaseException) -> None:
+        """제어는 계속 가는 곳의 예외(W-29 N) — 같은 곳의 누적 횟수로 처음·REPORT_EVERY 번마다만 알린다. 조치는 없다."""
+        with self._err_lock:
+            n = self._err_total[where] = self._err_total.get(where, 0) + 1
+        if n == 1 or n % REPORT_EVERY == 0:
+            f, ln = exc_where(e)
+            log.error("프로그램 오류(계속 진행): %s (%d번째): %s: %s", where, n, type(e).__name__, e, exc_info=e)
+            self._sysev("internal_error", "INTERNAL_ERROR",
+                        f"{where} 에서 프로그램 오류 {type(e).__name__}: {e} ({f}:{ln})" + (f", 누적 {n}번째" if n > 1 else ""),
+                        "error", where=where, file=f, line=ln, count=n, exc=type(e).__name__)
 
     def _control_failed(self, where: str, n: int, lim: int) -> None:
         p, eng, h = self.process, self.safety.engine, self.heater

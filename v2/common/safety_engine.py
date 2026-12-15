@@ -38,6 +38,7 @@ import traceback
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence
 
+from v2.common.errsink import report_exc
 from v2.common.judge import Persist
 
 # 우선순위(작을수록 먼저)
@@ -196,6 +197,7 @@ class SafetyEngine:
         self.handlers = handlers
         self.process = process
         self.on_event = on_event
+        self.on_error = None                     # (where, 예외) — 사건 전달 예외 알림(W-29 N)
         self.events: "collections.deque[SafetyEvent]" = collections.deque(maxlen=EVENTS_KEEP)
         self._p: Dict[str, Persist] = {}
         self._fired: Dict[str, bool] = {}
@@ -218,8 +220,8 @@ class SafetyEngine:
         if self.on_event:
             try:
                 self.on_event(e)
-            except Exception:
-                pass
+            except Exception as x:                 # 삼키지 않는다(W-29 N)
+                report_exc(getattr(self, "on_error", None), "safety._emit", x)
 
     def fired(self, rule_id: str) -> bool:
         return self._fired.get(rule_id, False)

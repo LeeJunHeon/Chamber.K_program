@@ -207,12 +207,21 @@ def _p(key, scale=1.0):
 
 
 def _age_ge(cfg, block, key, skip_suppressed=False):
-    """끊김 판정 — 나이 ≥ 한도. 값을 한 번도 못 받았으면(나이 없음) 모름."""
+    """끊김 판정 — 나이 ≥ 한도. 값을 한 번도 못 받았으면(나이 없음) 모름.
+    skip_suppressed: 억제(suppressed — 예: Filament 전환 유예) tick 은 판정하지 않고, 유예가 끝난 뒤부터 끊김 시간을 다시 센다
+    (v1 은 starting·stopping 에서 끊김 시계를 새로 시작. W-29 Q: 전에는 유예 전 끊김까지 더해 유예 뒤 첫 tick 에 바로 중단)."""
+    quiet = {"t": None}                        # 마지막 억제 tick 시각
+
     def cond(v, ctx):
         if skip_suppressed and v.q(block) == "suppressed":
+            quiet["t"] = v.t
             return None
         a = v.age(block)
-        return None if a is None else a >= cfg[key]
+        if a is None:
+            return None
+        if skip_suppressed and quiet["t"] is not None:
+            a = min(a, v.t - quiet["t"])
+        return a >= cfg[key]
     return cond
 
 

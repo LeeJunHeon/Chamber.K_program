@@ -75,6 +75,7 @@ import uuid
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional
 
+from v2.common.errsink import report_exc
 from v2.common.judge import Persist
 from v2.chk import blocks as BK
 from v2.chk.heater_cascade import SettleTracker, mmss
@@ -126,6 +127,7 @@ class ProcessEngine:
         self.plc, self.mfc, self.dc, self.rfp, self.ig, self.heater = plc, mfc, dc, rfp, ig, heater
         self.links = links
         self.on_event = on_event
+        self.on_error = None                     # (where, 예외) — 사건 전달 예외 알림(W-29 N)
         self.safety = None                      # ChkSafety — 연결은 만든 쪽이(서로 참조)
         self._lock = threading.RLock()
         self.state = "IDLE"
@@ -311,8 +313,8 @@ class ProcessEngine:
         if self.on_event:
             try:
                 self.on_event(e)
-            except Exception:
-                pass
+            except Exception as x:                 # 삼키지 않는다(W-29 N)
+                report_exc(getattr(self, "on_error", None), "process._emit", x)
 
     def note_plc_manual(self, target: str, on: bool, source: str, by: Optional[str] = None) -> None:
         """공정 중 PLC 버튼 실행 기록(PLC_MANUAL_IN_PROCESS, info) — 대상·켬/끔·출처·요청자·시각(사용자 결정 2026-10-20)."""

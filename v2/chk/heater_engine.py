@@ -29,6 +29,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional
 
+from v2.common.errsink import report_exc
 from v2.chk import heater_cascade as HC
 from v2.chk.heater_cascade import HeaterCascade, approach_rate, ramp_minutes   # noqa: F401 — 시험·다른 모듈이 여기서 가져간다
 from v2.chk.process_steps import (StepRunner, build_gas_intro_steps, build_gas_pre_steps, build_gas_release_steps,
@@ -1163,6 +1164,7 @@ class HeaterEngine:
                  learned_path=None) -> None:
         self.clock, self.cfg, self.plc, self.mfc = clock, cfg, plc, mfc
         self.on_event = on_event
+        self.on_error = None                     # (where, 예외) — 사건 전달 예외 알림(W-29 N)
         self.process_active = process_active
         self.port = HeaterPort(plc)
         self._lock = threading.RLock()
@@ -1213,8 +1215,8 @@ class HeaterEngine:
         if self.on_event:
             try:
                 self.on_event(e)
-            except Exception:
-                pass
+            except Exception as x:                 # 삼키지 않는다(W-29 N)
+                report_exc(getattr(self, "on_error", None), "heater._emit", x)
 
     def _msg(self, level: str, text: str) -> None:
         self._emit(HeaterEvent("message", level, text))

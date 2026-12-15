@@ -25,6 +25,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Optional
 
+from v2.common.errsink import report_exc
 from v2.common.transport import Cancelled
 from v2.chk.devices import DC_DELIMITER_BYTES
 from v2.common.worker import SEQ_DONE, Request, Result, Sequence, Worker
@@ -77,6 +78,7 @@ class DcDriver:
         self.model: Optional[str] = None
         self.last_state: Optional[str] = None     # FACT:LAST-STA? 값(연결 때)
         self.meas_listeners: list = []            # (값, 읽기 시작 시각) — 정전류 제어
+        self.on_error = None                      # (where, 예외) — 듣는 쪽 예외 알림(W-29 N, ChkSystem 이 붙인다)
         self.out_at_connect: Optional[bool] = None   # 연결 때 OUTP? 값
         self.maybe_on = False                        # 출력이 켜졌을 수 있다(v1 _output_maybe_on) — OFF 확인되면 거짓
         self.running = False                         # 출력을 켰다(start_output) — OFF 요청까지(v1 _is_running)
@@ -127,8 +129,8 @@ class DcDriver:
         for f in list(self.meas_listeners):        # 정전류 제어(공정 엔진) — 측정 직후 ΔI, CURR 는 t0 + DC_CURR_WRITE_DELAY_MS
             try:
                 f(out, t0)
-            except Exception:
-                pass
+            except Exception as e:                 # 삼키지 않는다 — traceback 로그 + error 사건(W-29 N)
+                report_exc(self.on_error, "dc.meas_listeners", e)
         return out
 
     # ───────── 연결 ─────────
@@ -251,14 +253,27 @@ class DcDriver:
         tries = self.cfg["DC_OFF_VERIFY_TRIES"]
         self.running = False
         answers = []
+        superseded = []                                     # 이 OFF 뒤에 새 시작(start_output)이 출력의 주인이 됨
+
+        def taken() -> bool:
+            """새 시작이 주인 — 이 OFF 순서는 끄거나 다시 끄지 않고 끝낸다(v1 T97. W-29 Q: 전에는 확인 중 OUTP? 가 1 이면
+            OUTP OFF 를 다시 보내 새 공정의 출력을 껐다)."""
+            if self.running:
+                superseded.append(True)
+                return True
+            return False
 
         def off(s):
+            if taken():
+                return SEQ_DONE
             self._write(s, "OUTP OFF")
             self.out = False
             self._suppress_after_off()
 
         def verify(k):
             def fn(s):
+                if taken():
+                    return SEQ_DONE
                 try:
                     a = self._query(s, "OUTP?")
                 except Cancelled:
@@ -279,7 +294,9 @@ class DcDriver:
             return fn
 
         def done(name, reason, results):
-            if reason and reason != "BENCH_READ_ONLY":
+            if superseded:                                  # 새 시작이 가져감 — 미확인 에피소드·재시도 없음(그 공정이 관리)
+                reason = None
+            elif reason and reason != "BENCH_READ_ONLY":
                 if not self.maybe_on:                       # 켠 적 없음 — 에피소드가 아니라 정보 한 줄(v1 356-359)
                     self._emit("off_unverified", "DC OFF 생략/미확인(" + "/".join(answers) + "): 이번 실행에서 출력을 켠 적 없음")
                     reason = None

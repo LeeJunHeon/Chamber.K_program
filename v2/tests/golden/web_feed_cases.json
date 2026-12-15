@@ -1,10 +1,10 @@
 {
- "exportVersion": 25,
- "bundleHash": "dbc2ec441ef183e61abfb0f01bff42d55082ecd5b495ad8d042aa9c19a06d0db",
+ "exportVersion": 28,
+ "bundleHash": "f092ed1b9e5d7fe323d2c1f2148fc0f13e3512a495b3078ac47ea63220862965",
  "bundle": {
-  "version": 25,
-  "hash": "dbc2ec441ef183e61abfb0f01bff42d55082ecd5b495ad8d042aa9c19a06d0db",
-  "paramSchemaHash": "a31f444ad3ea4ee26270a944930ecdddfe6307e332dc38243688b00c1fd78924",
+  "version": 28,
+  "hash": "f092ed1b9e5d7fe323d2c1f2148fc0f13e3512a495b3078ac47ea63220862965",
+  "paramSchemaHash": "249b1876e81282feba9c6eab9cc3dc8cbe531c8a7e252574a5361514de52d4e1",
   "configVersion": null,
   "overriddenKeys": [],
   "params": [
@@ -493,6 +493,18 @@
     "group": "tick",
     "label": "PLC 내부 폴링 주기",
     "desc": "PLC 안전 비트(MV·인터락·히터)를 읽는 주기입니다. 기본 250 ms 면 1초에 4번 읽고, 그중 정각 회차 값을 1초 기록에 씁니다."
+   },
+   {
+    "key": "TICK_STALL_ALL_STOP_SEC",
+    "group": "tick",
+    "label": "1초 처리 멈춤 ALL STOP",
+    "desc": "1초 기록 한 줄이 이 시간 동안 하나도 닫히지 않거나 1초 처리 스레드가 죽으면, 따로 도는 감시가 안전 규칙 상태와 관계없이 ALL STOP 을 한 번 합니다. 1초 처리가 멈추면 안전 규칙·히터 하트비트·공정이 모두 멈추기 때문입니다."
+   },
+   {
+    "key": "INTERNAL_ERROR_ALL_STOP_COUNT",
+    "group": "tick",
+    "label": "같은 처리 연속 오류 ALL STOP",
+    "desc": "1초 처리 가운데 제어에 쓰는 호출(PLC·Ion Gauge 1초 처리, 공정, 히터, 안전 규칙)이 이 횟수만큼 이어서 프로그램 오류를 내고 출력(파워·가스·히터·Filament)이 켜져 있으면 ALL STOP 을 한 번 합니다. 한 번 오류면 공정 중단·히터 끄기만 합니다."
    },
    {
     "key": "PLC_READ_DEADLINE_MS",
@@ -1027,6 +1039,18 @@
     "group": "rfpulse",
     "label": "RF Pulse 프레임 원문 기록",
     "desc": "RF Pulse 장비와 주고받은 통신 프레임 원문을 남길지 정합니다. 원문은 노트북의 파일에만 씁니다."
+   },
+   {
+    "key": "RFPULSE_OFF_RETRY_SEC",
+    "group": "rfpulse",
+    "label": "RF Pulse OFF 미확인 재시도 첫 간격",
+    "desc": "RF Pulse 출력 끄기를 확인하지 못했을 때 끄기를 다시 시도하기까지의 첫 간격입니다. 실패할 때마다 두 배로 늘어나 '끊김 기록 간격'까지 커지고, 꺼짐이 확인되거나 RF Pulse 를 다시 켜면 멈춥니다."
+   },
+   {
+    "key": "RFPULSE_OFF_DEADLINE_SEC",
+    "group": "rfpulse",
+    "label": "RF Pulse OFF 요청 마감",
+    "desc": "RF Pulse 끄기 요청이 이 시간 안에 시작되지 못하면 이번 시도는 실패로 보고, 켠 적이 있으면 다시 시도합니다."
    },
    {
     "key": "STOP_RFPULSE_OFF_TIMEOUT_SEC",
@@ -1771,6 +1795,12 @@
     "group": "record",
     "label": "NAS 오늘 DB 사본 주기",
     "desc": "오늘 기록 DB 를 SQLite 백업으로 떠서 'NAS 사본 폴더'로 복사하는 주기입니다."
+   },
+   {
+    "key": "RECORDER_RECOVER_SEC",
+    "group": "record",
+    "label": "기록 복구 판정 시간",
+    "desc": "기록 쓰기 실패나 버림 뒤 이 시간 동안 새 문제 없이 다시 저장되면 복구 알림을 한 번 남깁니다. 실패 경고는 문제가 처음 생길 때 한 번만 남깁니다."
    }
   ],
   "commands": [
@@ -1842,11 +1872,9 @@
     "states": [
      "*"
     ],
-    "requires": [
-     "PLC_LINK_UP"
-    ],
+    "requires": [],
     "args": [],
-    "desc": "히터 레시피를 멈추고 RUN 을 0 으로 한다. 공정이 히터를 쓰는 중이면 공정도 중단한다(이상이 아닌 사용자 정지 USER_STOP)",
+    "desc": "히터 레시피를 멈추고 RUN 을 0 으로 한다. 공정이 히터를 쓰는 중이면 공정도 중단한다(이상이 아닌 사용자 정지 USER_STOP). PLC 가 끊겨 있어도 받고, RUN=0 은 PLC 가 돌아오면 쓴다(W-28 K)",
     "v1": "",
     "benchOk": false,
     "hmi": "always"
@@ -2319,11 +2347,9 @@
     "states": [
      "*"
     ],
-    "requires": [
-     "PLC_LINK_UP"
-    ],
+    "requires": [],
     "args": [],
-    "desc": "레시피가 없어도 안전하게 끝낸다(RUN=0·램프 복구·SV=PV, v1 main.py:1953)",
+    "desc": "레시피가 없어도 안전하게 끝낸다(RUN=0·램프 복구·SV=PV, v1 main.py:1953). PLC 가 끊겨 있어도 받고, RUN=0 은 PLC 가 돌아오면 쓴다(W-28 K)",
     "v1": "RECIPE_HEATER_STOP",
     "benchOk": false,
     "hmi": "operate"
@@ -3886,6 +3912,18 @@
     "help": "안전 등급이 높은 설정은 공정과 히터가 멈춘 뒤에 바꿀 수 있습니다."
    },
    {
+    "code": "STOP_NOT_STARTED",
+    "label": "정지 순서 시작 실패",
+    "category": "reject",
+    "help": "STOP 을 받았지만 정지 순서를 시작하지 못했습니다. ALL STOP 으로 끄세요."
+   },
+   {
+    "code": "STOP_SEQUENCE_STUCK",
+    "label": "멈춘 정지 순서를 ALL STOP 으로 정리",
+    "category": "reject",
+    "help": "정지 중 표시만 남고 정지 순서가 돌지 않아 ALL STOP 으로 모두 껐습니다."
+   },
+   {
     "code": "CLEANUP_RUNNING",
     "label": "남은 출력 정리 중",
     "category": "reject",
@@ -4258,6 +4296,12 @@
     "help": "프로그램이 닫혀 파워 출력을 껐습니다. 펌프·밸브는 그대로입니다."
    },
    {
+    "code": "PROGRAM_INTERNAL_ERROR",
+    "label": "프로그램 오류로 중단",
+    "category": "abort",
+    "help": "공정을 다루는 프로그램 처리에서 오류가 나 공정을 멈췄습니다. 로그 파일을 담당자에게 보내 주세요."
+   },
+   {
     "code": "FLOW_DEVIATION",
     "label": "가스 유량 이탈",
     "category": "info",
@@ -4382,6 +4426,12 @@
     "label": "RF Pulse 복구 뒤 출력 정리",
     "category": "info",
     "help": "RF Pulse 통신이 돌아와 출력을 다시 껐습니다."
+   },
+   {
+    "code": "IG_RECOVERED_SAFE",
+    "label": "Ion Gauge 복구 뒤 Filament 정리",
+    "category": "info",
+    "help": "Ion Gauge 통신이 돌아와, 끊김으로 중단한 공정이 켠 Filament 를 껐습니다."
    },
    {
     "code": "MV_INTERLOCK_BLIP",
@@ -4592,6 +4642,60 @@
     "label": "일시정지가 곧 한도",
     "category": "info",
     "help": "일시정지가 길어져 곧 정지 순서를 실행합니다."
+   },
+   {
+    "code": "INTERNAL_ERROR_RECOVERED",
+    "label": "프로그램 오류 뒤 다시 정상",
+    "category": "info",
+    "help": "오류가 나던 프로그램 처리가 다시 정상으로 돌았습니다."
+   },
+   {
+    "code": "INTERNAL_ERROR_REPEATED",
+    "label": "같은 처리 오류 반복으로 ALL STOP",
+    "category": "info",
+    "help": "같은 프로그램 처리가 이어서 오류를 내 켜진 출력을 ALL STOP 으로 모두 껐습니다. 로그 파일을 담당자에게 보내 주세요."
+   },
+   {
+    "code": "TICK_STALLED",
+    "label": "1초 처리 멈춤으로 ALL STOP",
+    "category": "info",
+    "help": "1초 처리가 멈춰 안전 확인을 할 수 없어 ALL STOP 으로 모두 껐습니다. 프로그램을 다시 시작하세요."
+   },
+   {
+    "code": "THREAD_DIED",
+    "label": "프로그램 처리 하나가 오류로 멈춤",
+    "category": "info",
+    "help": "프로그램 처리 하나가 오류로 끝났습니다. 로그 파일을 담당자에게 보내 주세요."
+   },
+   {
+    "code": "RECORDER_FAILED",
+    "label": "기록 저장 실패",
+    "category": "info",
+    "help": "노트북 기록 파일에 저장하지 못하고 있습니다. 제어는 그대로이며, 노트북 저장 공간과 기록 폴더를 확인하세요."
+   },
+   {
+    "code": "RECORDER_RECOVERED",
+    "label": "기록 저장 복구",
+    "category": "info",
+    "help": "노트북 기록 파일에 다시 저장합니다. 실패한 동안의 기록은 빠져 있습니다."
+   },
+   {
+    "code": "RECIPE_RECHECK_FAILED",
+    "label": "설정이 바뀌어 레시피를 시작할 수 없음",
+    "category": "info",
+    "help": "설정이 바뀌어 적재한 레시피가 지금 설정에 맞지 않습니다. 레시피나 설정을 고친 뒤 시작하세요."
+   },
+   {
+    "code": "LOCK_BUSY",
+    "label": "정지 단계가 기다리다 넘어감",
+    "category": "info",
+    "help": "정지 단계 하나가 프로그램 처리를 기다리다 넘어갔습니다. 다음 단계는 그대로 실행했습니다."
+   },
+   {
+    "code": "RULE_ACTION_FAILED",
+    "label": "안전 규칙 조치 실패로 ALL STOP",
+    "category": "info",
+    "help": "안전 규칙의 중단 조치가 오류로 실패해 ALL STOP 으로 모두 껐습니다. 로그 파일을 담당자에게 보내 주세요."
    },
    {
     "code": "MANUAL_BLOCK",
@@ -7011,7 +7115,7 @@
      "args": {},
      "timeoutParam": null,
      "must": true,
-     "when": "이번 행에서 DC 를 켰으면",
+     "when": "행이 DC 를 쓰거나 DC 가 켜졌을 수 있으면",
      "desc": "DC 끄기(확인형)를 보내고 다음 단계로 간다",
      "nowait": true,
      "label": "DC 끄기"
@@ -7022,7 +7126,7 @@
      "args": {},
      "timeoutParam": null,
      "must": true,
-     "when": "이번 행에서 RF Pulse 를 켰으면",
+     "when": "행이 RF Pulse 를 쓰거나 RF Pulse 가 켜졌을 수 있으면",
      "desc": "RF Pulse 끄기를 보내고 다음 단계로 간다(램프다운 없음)",
      "nowait": true,
      "label": "RF Pulse 끄기"
@@ -8197,6 +8301,55 @@
     "desc": "윈도우 전원 설정을 읽지 못했습니다. 설정은 바꾸지 않았습니다."
    },
    {
+    "source": "app",
+    "kind": "internal_error",
+    "label": "프로그램 오류",
+    "level": "main",
+    "desc": "프로그램 처리 하나에서 오류가 났습니다. 다른 처리는 계속하며, 공정·히터에 쓰는 처리면 공정을 멈추고 히터를 끕니다."
+   },
+   {
+    "source": "app",
+    "kind": "internal_recovered",
+    "label": "프로그램 오류 뒤 정상",
+    "level": "main",
+    "desc": "오류가 나던 프로그램 처리가 다시 정상으로 돌았습니다."
+   },
+   {
+    "source": "app",
+    "kind": "internal_error_repeated",
+    "label": "같은 처리 오류 반복",
+    "level": "main",
+    "desc": "같은 처리가 이어서 오류를 내 켜진 출력을 ALL STOP 으로 모두 껐습니다."
+   },
+   {
+    "source": "app",
+    "kind": "tick_stalled",
+    "label": "1초 처리 멈춤",
+    "level": "main",
+    "desc": "1초 처리가 멈춰 안전 확인을 할 수 없어 ALL STOP 으로 모두 껐습니다. 프로그램을 다시 시작하세요."
+   },
+   {
+    "source": "app",
+    "kind": "thread_died",
+    "label": "프로그램 처리 멈춤",
+    "level": "main",
+    "desc": "프로그램 처리 하나가 오류로 끝났습니다. 1초 처리나 정지 순서면 ALL STOP 으로 모두 껐습니다."
+   },
+   {
+    "source": "app",
+    "kind": "recorder_failed",
+    "label": "기록 저장 실패",
+    "level": "main",
+    "desc": "노트북 기록 파일에 저장하지 못하고 있습니다. 제어는 그대로이며, 노트북 저장 공간과 기록 폴더를 확인하세요."
+   },
+   {
+    "source": "app",
+    "kind": "recorder_recovered",
+    "label": "기록 저장 복구",
+    "level": "main",
+    "desc": "노트북 기록 파일에 다시 저장합니다. 실패한 동안의 기록은 빠져 있습니다."
+   },
+   {
     "source": "process",
     "kind": "targets",
     "label": "장착 타겟 채움",
@@ -8355,7 +8508,21 @@
     "kind": "off_unconfirmed",
     "label": "꺼짐 미확인",
     "level": "main",
-    "desc": "RF Pulse 꺼짐을 확인하지 못했습니다. 장비 앞면을 확인하세요."
+    "desc": "RF Pulse 꺼짐을 확인하지 못해 통신되면 다시 끕니다. 이어지면 장비 앞면을 확인하세요."
+   },
+   {
+    "source": "rfp",
+    "kind": "off_unverified",
+    "label": "꺼짐 확인 생략",
+    "level": "detail",
+    "desc": "이번 실행에서 RF Pulse 를 켠 적이 없어 꺼짐 확인을 생략했습니다."
+   },
+   {
+    "source": "rfp",
+    "kind": "off_retry_stop",
+    "label": "꺼짐 재시도 멈춤",
+    "level": "detail",
+    "desc": "RF Pulse 를 다시 켜서 꺼짐 재시도를 멈췄습니다."
    },
    {
     "source": "ig",
@@ -11163,13 +11330,13 @@
      "type": "hello",
      "data": {
       "equipment": "CHK2",
-      "instance": "b4f2eff8daba486d93ea7911348510b5",
+      "instance": "217996287f4e43238d7506fc050a6b90",
       "program": "chk-v2",
       "version": "unknown",
       "runMode": "prod",
-      "schemaHash": "a31f444ad3ea4ee26270a944930ecdddfe6307e332dc38243688b00c1fd78924",
+      "schemaHash": "249b1876e81282feba9c6eab9cc3dc8cbe531c8a7e252574a5361514de52d4e1",
       "configVersion": 0,
-      "webSchemaHash": "dbc2ec441ef183e61abfb0f01bff42d55082ecd5b495ad8d042aa9c19a06d0db",
+      "webSchemaHash": "f092ed1b9e5d7fe323d2c1f2148fc0f13e3512a495b3078ac47ea63220862965",
       "overriddenKeys": [],
       "snapshotColumns": [
        "ts",
@@ -11449,7 +11616,7 @@
       "level": "info",
       "code": "MARKER_WRITTEN",
       "ruleId": null,
-      "message": "D00060=0xFA5A",
+      "message": "D00060=0xC98F",
       "context": {
        "source": "plc",
        "kind": "marker_written",
@@ -11579,13 +11746,13 @@
      "type": "hello",
      "data": {
       "equipment": "CHK2",
-      "instance": "4dc19556b45b40c9a705d98fb9f621a3",
+      "instance": "c061d3783739444d86f893649997cb16",
       "program": "chk-v2",
       "version": "unknown",
       "runMode": "prod",
-      "schemaHash": "a31f444ad3ea4ee26270a944930ecdddfe6307e332dc38243688b00c1fd78924",
+      "schemaHash": "249b1876e81282feba9c6eab9cc3dc8cbe531c8a7e252574a5361514de52d4e1",
       "configVersion": 0,
-      "webSchemaHash": "dbc2ec441ef183e61abfb0f01bff42d55082ecd5b495ad8d042aa9c19a06d0db",
+      "webSchemaHash": "f092ed1b9e5d7fe323d2c1f2148fc0f13e3512a495b3078ac47ea63220862965",
       "overriddenKeys": [],
       "snapshotColumns": [
        "ts",
@@ -11865,7 +12032,7 @@
       "level": "info",
       "code": "MARKER_WRITTEN",
       "ruleId": null,
-      "message": "D00060=0xDAAD",
+      "message": "D00060=0x65DC",
       "context": {
        "source": "plc",
        "kind": "marker_written",
@@ -11974,7 +12141,7 @@
     {
      "type": "run_start",
      "data": {
-      "runId": "b66ff62e5b71",
+      "runId": "9d79f9034fc6",
       "recipeName": null,
       "by": "web",
       "name": "Ti 증착",
@@ -12487,7 +12654,7 @@
         "index": 1,
         "total": 12,
         "t": 1760000005.3425,
-        "run_id": "b66ff62e5b71"
+        "run_id": "9d79f9034fc6"
        }
       }
      }
@@ -12577,7 +12744,7 @@
         "total": 12,
         "elapsed_s": 3.0,
         "t": 1760000008.3425,
-        "run_id": "b66ff62e5b71"
+        "run_id": "9d79f9034fc6"
        }
       }
      }
@@ -12606,7 +12773,7 @@
         "index": 2,
         "total": 12,
         "t": 1760000008.3425,
-        "run_id": "b66ff62e5b71"
+        "run_id": "9d79f9034fc6"
        }
       }
      }
@@ -12712,7 +12879,7 @@
         "total": 12,
         "elapsed_s": 7.0,
         "t": 1760000015.3425,
-        "run_id": "b66ff62e5b71"
+        "run_id": "9d79f9034fc6"
        }
       }
      }
@@ -12744,7 +12911,7 @@
         "index": 3,
         "total": 12,
         "t": 1760000015.3425,
-        "run_id": "b66ff62e5b71"
+        "run_id": "9d79f9034fc6"
        }
       }
      }
@@ -12895,7 +13062,7 @@
         "total": 12,
         "elapsed_s": 7.0,
         "t": 1760000022.3425,
-        "run_id": "b66ff62e5b71"
+        "run_id": "9d79f9034fc6"
        }
       }
      }
@@ -12931,7 +13098,7 @@
         "index": 4,
         "total": 12,
         "t": 1760000022.3425,
-        "run_id": "b66ff62e5b71"
+        "run_id": "9d79f9034fc6"
        }
       }
      }
@@ -13016,7 +13183,7 @@
         "total": 12,
         "elapsed_s": 1.0,
         "t": 1760000023.3414583,
-        "run_id": "b66ff62e5b71"
+        "run_id": "9d79f9034fc6"
        }
       }
      }
@@ -13045,7 +13212,7 @@
         "index": 5,
         "total": 12,
         "t": 1760000023.3414583,
-        "run_id": "b66ff62e5b71"
+        "run_id": "9d79f9034fc6"
        }
       }
      }
@@ -13091,7 +13258,7 @@
         "total": 12,
         "elapsed_s": 6.0,
         "t": 1760000029.3404167,
-        "run_id": "b66ff62e5b71"
+        "run_id": "9d79f9034fc6"
        }
       }
      }
@@ -13122,7 +13289,7 @@
         "index": 6,
         "total": 12,
         "t": 1760000029.3404167,
-        "run_id": "b66ff62e5b71"
+        "run_id": "9d79f9034fc6"
        }
       }
      }
@@ -13188,7 +13355,7 @@
         "total": 12,
         "elapsed_s": 1.0,
         "t": 1760000030.3404167,
-        "run_id": "b66ff62e5b71"
+        "run_id": "9d79f9034fc6"
        }
       }
      }
@@ -13222,7 +13389,7 @@
         "index": 7,
         "total": 12,
         "t": 1760000030.3404167,
-        "run_id": "b66ff62e5b71"
+        "run_id": "9d79f9034fc6"
        }
       }
      }
@@ -13337,7 +13504,7 @@
         "total": 12,
         "elapsed_s": 18.0,
         "t": 1760000048.3404167,
-        "run_id": "b66ff62e5b71"
+        "run_id": "9d79f9034fc6"
        }
       }
      }
@@ -13373,7 +13540,7 @@
         "index": 8,
         "total": 12,
         "t": 1760000048.3404167,
-        "run_id": "b66ff62e5b71"
+        "run_id": "9d79f9034fc6"
        }
       }
      }
@@ -13514,7 +13681,7 @@
         "total": 12,
         "elapsed_s": 21.0,
         "t": 1760000069.3414583,
-        "run_id": "b66ff62e5b71"
+        "run_id": "9d79f9034fc6"
        }
       }
      }
@@ -13550,7 +13717,7 @@
         "index": 9,
         "total": 12,
         "t": 1760000069.3414583,
-        "run_id": "b66ff62e5b71"
+        "run_id": "9d79f9034fc6"
        }
       }
      }
@@ -13691,7 +13858,7 @@
         "total": 12,
         "elapsed_s": 24.0,
         "t": 1760000093.3414583,
-        "run_id": "b66ff62e5b71"
+        "run_id": "9d79f9034fc6"
        }
       }
      }
@@ -13722,7 +13889,7 @@
         "index": 10,
         "total": 12,
         "t": 1760000093.3414583,
-        "run_id": "b66ff62e5b71"
+        "run_id": "9d79f9034fc6"
        }
       }
      }
@@ -13788,7 +13955,7 @@
         "total": 12,
         "elapsed_s": 6.0,
         "t": 1760000099.3414583,
-        "run_id": "b66ff62e5b71"
+        "run_id": "9d79f9034fc6"
        }
       }
      }
@@ -13818,7 +13985,7 @@
         "index": 11,
         "total": 12,
         "t": 1760000099.3414583,
-        "run_id": "b66ff62e5b71"
+        "run_id": "9d79f9034fc6"
        }
       }
      }
@@ -13897,7 +14064,7 @@
         "total": 12,
         "elapsed_s": 13.0,
         "t": 1760000112.3414583,
-        "run_id": "b66ff62e5b71"
+        "run_id": "9d79f9034fc6"
        }
       }
      }
@@ -13925,7 +14092,7 @@
         "index": 12,
         "total": 12,
         "t": 1760000112.3414583,
-        "run_id": "b66ff62e5b71"
+        "run_id": "9d79f9034fc6"
        }
       }
      }
@@ -14226,7 +14393,7 @@
         "total": 12,
         "elapsed_s": 5.5,
         "t": 1760000117.8260555,
-        "run_id": "b66ff62e5b71"
+        "run_id": "9d79f9034fc6"
        }
       }
      }
@@ -14234,7 +14401,7 @@
     {
      "type": "run_end",
      "data": {
-      "runId": "b66ff62e5b71",
+      "runId": "9d79f9034fc6",
       "result": "done",
       "reasonCode": null,
       "summary": {
@@ -14428,13 +14595,13 @@
      "type": "hello",
      "data": {
       "equipment": "CHK2",
-      "instance": "f1a779db990140ca88ab637ae19bd351",
+      "instance": "15a85a3e86d2476aad236e15d0d57621",
       "program": "chk-v2",
       "version": "unknown",
       "runMode": "prod",
-      "schemaHash": "a31f444ad3ea4ee26270a944930ecdddfe6307e332dc38243688b00c1fd78924",
+      "schemaHash": "249b1876e81282feba9c6eab9cc3dc8cbe531c8a7e252574a5361514de52d4e1",
       "configVersion": 0,
-      "webSchemaHash": "dbc2ec441ef183e61abfb0f01bff42d55082ecd5b495ad8d042aa9c19a06d0db",
+      "webSchemaHash": "f092ed1b9e5d7fe323d2c1f2148fc0f13e3512a495b3078ac47ea63220862965",
       "overriddenKeys": [],
       "snapshotColumns": [
        "ts",
@@ -14714,7 +14881,7 @@
       "level": "info",
       "code": "MARKER_WRITTEN",
       "ruleId": null,
-      "message": "D00060=0x5802",
+      "message": "D00060=0x7E7C",
       "context": {
        "source": "plc",
        "kind": "marker_written",
@@ -14823,7 +14990,7 @@
     {
      "type": "run_start",
      "data": {
-      "runId": "c887cef968a8",
+      "runId": "9696ad2e7fb0",
       "recipeName": null,
       "by": "web",
       "name": "Ti 증착",
@@ -15336,7 +15503,7 @@
         "index": 1,
         "total": 12,
         "t": 1760000005.3425,
-        "run_id": "c887cef968a8"
+        "run_id": "9696ad2e7fb0"
        }
       }
      }
@@ -15426,7 +15593,7 @@
         "total": 12,
         "elapsed_s": 3.0,
         "t": 1760000008.3425,
-        "run_id": "c887cef968a8"
+        "run_id": "9696ad2e7fb0"
        }
       }
      }
@@ -15455,7 +15622,7 @@
         "index": 2,
         "total": 12,
         "t": 1760000008.3425,
-        "run_id": "c887cef968a8"
+        "run_id": "9696ad2e7fb0"
        }
       }
      }
@@ -15561,7 +15728,7 @@
         "total": 12,
         "elapsed_s": 7.0,
         "t": 1760000015.3425,
-        "run_id": "c887cef968a8"
+        "run_id": "9696ad2e7fb0"
        }
       }
      }
@@ -15593,7 +15760,7 @@
         "index": 3,
         "total": 12,
         "t": 1760000015.3425,
-        "run_id": "c887cef968a8"
+        "run_id": "9696ad2e7fb0"
        }
       }
      }
@@ -15744,7 +15911,7 @@
         "total": 12,
         "elapsed_s": 7.0,
         "t": 1760000022.3425,
-        "run_id": "c887cef968a8"
+        "run_id": "9696ad2e7fb0"
        }
       }
      }
@@ -15780,7 +15947,7 @@
         "index": 4,
         "total": 12,
         "t": 1760000022.3425,
-        "run_id": "c887cef968a8"
+        "run_id": "9696ad2e7fb0"
        }
       }
      }
@@ -15865,7 +16032,7 @@
         "total": 12,
         "elapsed_s": 1.0,
         "t": 1760000023.3414583,
-        "run_id": "c887cef968a8"
+        "run_id": "9696ad2e7fb0"
        }
       }
      }
@@ -15894,7 +16061,7 @@
         "index": 5,
         "total": 12,
         "t": 1760000023.3414583,
-        "run_id": "c887cef968a8"
+        "run_id": "9696ad2e7fb0"
        }
       }
      }
@@ -16005,7 +16172,7 @@
       "level": "info",
       "code": "DC_SAFE_OFF",
       "ruleId": null,
-      "message": "4. 조건 아님 — 건너뜀",
+      "message": "4. DC 끄기(확인형)를 보내고 다음 단계로 간다 → sent",
       "context": {
        "source": "safety",
        "kind": "step",
@@ -16101,6 +16268,20 @@
      "type": "event",
      "data": {
       "level": "info",
+      "code": "OFF_CONFIRMED",
+      "ruleId": null,
+      "message": "OUTP?=0 (1회째, OFF)",
+      "context": {
+       "source": "dc",
+       "kind": "off_confirmed",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
       "code": "VERIFY_OK",
       "ruleId": null,
       "message": "valve_O: R6=V+100.0 (1회째)",
@@ -16159,7 +16340,7 @@
       "level": "info",
       "code": "AWAIT",
       "ruleId": null,
-      "message": "13. 4단계를 보내지 않음 — 건너뜀",
+      "message": "13. DC OFF 결과(기록) → ok",
       "context": {
        "source": "safety",
        "kind": "step",
@@ -16173,7 +16354,7 @@
       "level": "info",
       "code": "SEQ_DONE",
       "ruleId": null,
-      "message": "1:not_needed, 2:ok, 3:not_needed, 4:not_needed, 5:not_needed, 6:not_needed, 7:ok, 8:not_needed, 9:ok, 10:ok, 11:ok, 12:ok, 13:not_needed",
+      "message": "1:not_needed, 2:ok, 3:not_needed, 4:sent, 5:not_needed, 6:not_needed, 7:ok, 8:not_needed, 9:ok, 10:ok, 11:ok, 12:ok, 13:ok",
       "context": {
        "source": "safety",
        "kind": "seq_done",
@@ -16208,7 +16389,7 @@
         "total": 12,
         "elapsed_s": 9.3,
         "t": 1760000032.6760557,
-        "run_id": "c887cef968a8"
+        "run_id": "9696ad2e7fb0"
        }
       }
      }
@@ -16216,7 +16397,7 @@
     {
      "type": "run_end",
      "data": {
-      "runId": "c887cef968a8",
+      "runId": "9696ad2e7fb0",
       "result": "aborted",
       "reasonCode": "USER_STOP",
       "summary": {
@@ -16340,13 +16521,13 @@
      "type": "hello",
      "data": {
       "equipment": "CHK2",
-      "instance": "9a406aef7e8b4670a9eb24ca9f7a6e25",
+      "instance": "679bec5756234fc09c5e2d3b1c47aecd",
       "program": "chk-v2",
       "version": "unknown",
       "runMode": "prod",
-      "schemaHash": "a31f444ad3ea4ee26270a944930ecdddfe6307e332dc38243688b00c1fd78924",
+      "schemaHash": "249b1876e81282feba9c6eab9cc3dc8cbe531c8a7e252574a5361514de52d4e1",
       "configVersion": 0,
-      "webSchemaHash": "dbc2ec441ef183e61abfb0f01bff42d55082ecd5b495ad8d042aa9c19a06d0db",
+      "webSchemaHash": "f092ed1b9e5d7fe323d2c1f2148fc0f13e3512a495b3078ac47ea63220862965",
       "overriddenKeys": [],
       "snapshotColumns": [
        "ts",
@@ -16626,7 +16807,7 @@
       "level": "info",
       "code": "MARKER_WRITTEN",
       "ruleId": null,
-      "message": "D00060=0x3AA4",
+      "message": "D00060=0x2EC0",
       "context": {
        "source": "plc",
        "kind": "marker_written",
@@ -16735,7 +16916,7 @@
     {
      "type": "run_start",
      "data": {
-      "runId": "a85e04ec6c58",
+      "runId": "40fd3217a859",
       "recipeName": null,
       "by": "web",
       "name": "Ti 증착",
@@ -17248,7 +17429,7 @@
         "index": 1,
         "total": 12,
         "t": 1760000005.3425,
-        "run_id": "a85e04ec6c58"
+        "run_id": "40fd3217a859"
        }
       }
      }
@@ -17338,7 +17519,7 @@
         "total": 12,
         "elapsed_s": 3.0,
         "t": 1760000008.3425,
-        "run_id": "a85e04ec6c58"
+        "run_id": "40fd3217a859"
        }
       }
      }
@@ -17367,7 +17548,7 @@
         "index": 2,
         "total": 12,
         "t": 1760000008.3425,
-        "run_id": "a85e04ec6c58"
+        "run_id": "40fd3217a859"
        }
       }
      }
@@ -17473,7 +17654,7 @@
         "total": 12,
         "elapsed_s": 7.0,
         "t": 1760000015.3425,
-        "run_id": "a85e04ec6c58"
+        "run_id": "40fd3217a859"
        }
       }
      }
@@ -17505,7 +17686,7 @@
         "index": 3,
         "total": 12,
         "t": 1760000015.3425,
-        "run_id": "a85e04ec6c58"
+        "run_id": "40fd3217a859"
        }
       }
      }
@@ -17656,7 +17837,7 @@
         "total": 12,
         "elapsed_s": 7.0,
         "t": 1760000022.3425,
-        "run_id": "a85e04ec6c58"
+        "run_id": "40fd3217a859"
        }
       }
      }
@@ -17692,7 +17873,7 @@
         "index": 4,
         "total": 12,
         "t": 1760000022.3425,
-        "run_id": "a85e04ec6c58"
+        "run_id": "40fd3217a859"
        }
       }
      }
@@ -17777,7 +17958,7 @@
         "total": 12,
         "elapsed_s": 1.0,
         "t": 1760000023.3414583,
-        "run_id": "a85e04ec6c58"
+        "run_id": "40fd3217a859"
        }
       }
      }
@@ -17806,7 +17987,7 @@
         "index": 5,
         "total": 12,
         "t": 1760000023.3414583,
-        "run_id": "a85e04ec6c58"
+        "run_id": "40fd3217a859"
        }
       }
      }
@@ -17933,7 +18114,7 @@
       "level": "info",
       "code": "DC_SAFE_OFF",
       "ruleId": null,
-      "message": "4. 조건 아님 — 건너뜀",
+      "message": "4. DC 끄기(확인형)를 보내고 다음 단계로 간다 → sent",
       "context": {
        "source": "safety",
        "kind": "step",
@@ -18029,6 +18210,20 @@
      "type": "event",
      "data": {
       "level": "info",
+      "code": "OFF_CONFIRMED",
+      "ruleId": null,
+      "message": "OUTP?=0 (1회째, OFF)",
+      "context": {
+       "source": "dc",
+       "kind": "off_confirmed",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
       "code": "VERIFY_OK",
       "ruleId": null,
       "message": "valve_O: R6=V+100.0 (1회째)",
@@ -18087,7 +18282,7 @@
       "level": "info",
       "code": "AWAIT",
       "ruleId": null,
-      "message": "13. 4단계를 보내지 않음 — 건너뜀",
+      "message": "13. DC OFF 결과(기록) → ok",
       "context": {
        "source": "safety",
        "kind": "step",
@@ -18101,7 +18296,7 @@
       "level": "info",
       "code": "SEQ_DONE",
       "ruleId": null,
-      "message": "1:not_needed, 2:ok, 3:not_needed, 4:not_needed, 5:not_needed, 6:not_needed, 7:ok, 8:not_needed, 9:ok, 10:ok, 11:ok, 12:ok, 13:not_needed",
+      "message": "1:not_needed, 2:ok, 3:not_needed, 4:sent, 5:not_needed, 6:not_needed, 7:ok, 8:not_needed, 9:ok, 10:ok, 11:ok, 12:ok, 13:ok",
       "context": {
        "source": "safety",
        "kind": "seq_done",
@@ -18136,7 +18331,7 @@
         "total": 12,
         "elapsed_s": 10.3,
         "t": 1760000033.6760557,
-        "run_id": "a85e04ec6c58"
+        "run_id": "40fd3217a859"
        }
       }
      }
@@ -18144,7 +18339,7 @@
     {
      "type": "run_end",
      "data": {
-      "runId": "a85e04ec6c58",
+      "runId": "40fd3217a859",
       "result": "error",
       "reasonCode": "MV_INTERLOCK_LOST",
       "summary": {
@@ -18268,13 +18463,13 @@
      "type": "hello",
      "data": {
       "equipment": "CHK2",
-      "instance": "9618b9e6febb4a8f93c9ce413cca9fc2",
+      "instance": "8c4c2e0346a24ec0970e603848e32e31",
       "program": "chk-v2",
       "version": "unknown",
       "runMode": "prod",
-      "schemaHash": "a31f444ad3ea4ee26270a944930ecdddfe6307e332dc38243688b00c1fd78924",
+      "schemaHash": "249b1876e81282feba9c6eab9cc3dc8cbe531c8a7e252574a5361514de52d4e1",
       "configVersion": 0,
-      "webSchemaHash": "dbc2ec441ef183e61abfb0f01bff42d55082ecd5b495ad8d042aa9c19a06d0db",
+      "webSchemaHash": "f092ed1b9e5d7fe323d2c1f2148fc0f13e3512a495b3078ac47ea63220862965",
       "overriddenKeys": [],
       "snapshotColumns": [
        "ts",
@@ -18554,7 +18749,7 @@
       "level": "info",
       "code": "MARKER_WRITTEN",
       "ruleId": null,
-      "message": "D00060=0x9F37",
+      "message": "D00060=0xA986",
       "context": {
        "source": "plc",
        "kind": "marker_written",
@@ -18682,13 +18877,13 @@
      "type": "hello",
      "data": {
       "equipment": "CHK2",
-      "instance": "a793fb65c4e045e79115d43892034284",
+      "instance": "645e36e0ec5d4c4b9a68f3350927da74",
       "program": "chk-v2",
       "version": "unknown",
       "runMode": "prod",
-      "schemaHash": "a31f444ad3ea4ee26270a944930ecdddfe6307e332dc38243688b00c1fd78924",
+      "schemaHash": "249b1876e81282feba9c6eab9cc3dc8cbe531c8a7e252574a5361514de52d4e1",
       "configVersion": 0,
-      "webSchemaHash": "dbc2ec441ef183e61abfb0f01bff42d55082ecd5b495ad8d042aa9c19a06d0db",
+      "webSchemaHash": "f092ed1b9e5d7fe323d2c1f2148fc0f13e3512a495b3078ac47ea63220862965",
       "overriddenKeys": [],
       "snapshotColumns": [
        "ts",
@@ -18968,7 +19163,7 @@
       "level": "info",
       "code": "MARKER_WRITTEN",
       "ruleId": null,
-      "message": "D00060=0x9D18",
+      "message": "D00060=0xA935",
       "context": {
        "source": "plc",
        "kind": "marker_written",
@@ -19077,7 +19272,7 @@
     {
      "type": "run_start",
      "data": {
-      "runId": "4e4ffa3c1798",
+      "runId": "8887ef6d6ca1",
       "recipeName": null,
       "by": "web",
       "name": "수동 조작",
@@ -19250,7 +19445,7 @@
         "index": 1,
         "total": 1,
         "t": 1760000005.3425,
-        "run_id": "4e4ffa3c1798"
+        "run_id": "8887ef6d6ca1"
        }
       }
      }
@@ -19383,7 +19578,7 @@
         "total": 1,
         "elapsed_s": 14.0,
         "t": 1760000019.3425,
-        "run_id": "4e4ffa3c1798"
+        "run_id": "8887ef6d6ca1"
        }
       }
      }
@@ -19413,7 +19608,7 @@
         },
         "result": "done",
         "reason": null,
-        "run_id": "4e4ffa3c1798",
+        "run_id": "8887ef6d6ca1",
         "t": 1760000019.3425,
         "level": "info"
        }
@@ -19491,7 +19686,7 @@
         "index": 2,
         "total": 2,
         "t": 1760000020.0,
-        "run_id": "4e4ffa3c1798"
+        "run_id": "8887ef6d6ca1"
        }
       }
      }
@@ -19569,7 +19764,7 @@
         "total": 2,
         "elapsed_s": 1.3,
         "t": 1760000021.3425,
-        "run_id": "4e4ffa3c1798"
+        "run_id": "8887ef6d6ca1"
        }
       }
      }
@@ -19598,7 +19793,7 @@
         },
         "result": "done",
         "reason": null,
-        "run_id": "4e4ffa3c1798",
+        "run_id": "8887ef6d6ca1",
         "t": 1760000021.3425,
         "level": "info"
        }
@@ -19636,7 +19831,7 @@
        "data": {
         "by": "local",
         "source": "local",
-        "run_id": "4e4ffa3c1798",
+        "run_id": "8887ef6d6ca1",
         "t": 1760000022.0,
         "level": "info"
        }
@@ -19914,7 +20109,7 @@
     {
      "type": "run_end",
      "data": {
-      "runId": "4e4ffa3c1798",
+      "runId": "8887ef6d6ca1",
       "result": "done",
       "reasonCode": "MANUAL_END",
       "summary": {
@@ -20025,13 +20220,13 @@
      "type": "hello",
      "data": {
       "equipment": "CHK2",
-      "instance": "47550ecfbe594d4b98c10b010a9e572d",
+      "instance": "85d5bf8a15084ea696504e7ca0a6e47c",
       "program": "chk-v2",
       "version": "unknown",
       "runMode": "prod",
-      "schemaHash": "a31f444ad3ea4ee26270a944930ecdddfe6307e332dc38243688b00c1fd78924",
+      "schemaHash": "249b1876e81282feba9c6eab9cc3dc8cbe531c8a7e252574a5361514de52d4e1",
       "configVersion": 0,
-      "webSchemaHash": "dbc2ec441ef183e61abfb0f01bff42d55082ecd5b495ad8d042aa9c19a06d0db",
+      "webSchemaHash": "f092ed1b9e5d7fe323d2c1f2148fc0f13e3512a495b3078ac47ea63220862965",
       "overriddenKeys": [],
       "snapshotColumns": [
        "ts",
@@ -20311,7 +20506,7 @@
       "level": "info",
       "code": "MARKER_WRITTEN",
       "ruleId": null,
-      "message": "D00060=0xF076",
+      "message": "D00060=0xDA27",
       "context": {
        "source": "plc",
        "kind": "marker_written",
@@ -20521,13 +20716,13 @@
      "type": "hello",
      "data": {
       "equipment": "CHK2",
-      "instance": "28a9423d29a8492297fb627b95ba8222",
+      "instance": "3b326ff114e54b24aae734970a742eda",
       "program": "chk-v2",
       "version": "unknown",
       "runMode": "prod",
-      "schemaHash": "a31f444ad3ea4ee26270a944930ecdddfe6307e332dc38243688b00c1fd78924",
+      "schemaHash": "249b1876e81282feba9c6eab9cc3dc8cbe531c8a7e252574a5361514de52d4e1",
       "configVersion": 0,
-      "webSchemaHash": "dbc2ec441ef183e61abfb0f01bff42d55082ecd5b495ad8d042aa9c19a06d0db",
+      "webSchemaHash": "f092ed1b9e5d7fe323d2c1f2148fc0f13e3512a495b3078ac47ea63220862965",
       "overriddenKeys": [],
       "snapshotColumns": [
        "ts",
@@ -20807,7 +21002,7 @@
       "level": "info",
       "code": "MARKER_WRITTEN",
       "ruleId": null,
-      "message": "D00060=0x7D74",
+      "message": "D00060=0x8E4B",
       "context": {
        "source": "plc",
        "kind": "marker_written",
@@ -20959,13 +21154,13 @@
      "type": "hello",
      "data": {
       "equipment": "CHK2",
-      "instance": "c3b7dd4676cd4c7faae7149af1f0f4fa",
+      "instance": "9865ef4a87244124bd4b5bd7cde51761",
       "program": "chk-v2",
       "version": "unknown",
       "runMode": "prod",
-      "schemaHash": "a31f444ad3ea4ee26270a944930ecdddfe6307e332dc38243688b00c1fd78924",
+      "schemaHash": "249b1876e81282feba9c6eab9cc3dc8cbe531c8a7e252574a5361514de52d4e1",
       "configVersion": 0,
-      "webSchemaHash": "dbc2ec441ef183e61abfb0f01bff42d55082ecd5b495ad8d042aa9c19a06d0db",
+      "webSchemaHash": "f092ed1b9e5d7fe323d2c1f2148fc0f13e3512a495b3078ac47ea63220862965",
       "overriddenKeys": [],
       "snapshotColumns": [
        "ts",
@@ -21245,7 +21440,7 @@
       "level": "info",
       "code": "MARKER_WRITTEN",
       "ruleId": null,
-      "message": "D00060=0xF38E",
+      "message": "D00060=0xCCF6",
       "context": {
        "source": "plc",
        "kind": "marker_written",
@@ -21497,13 +21692,13 @@
      "type": "hello",
      "data": {
       "equipment": "CHK2",
-      "instance": "f669402077084c6f9b50f225d7013fdf",
+      "instance": "6eb4a3e8a1e9414093b3d26fc78e680e",
       "program": "chk-v2",
       "version": "unknown",
       "runMode": "prod",
-      "schemaHash": "a31f444ad3ea4ee26270a944930ecdddfe6307e332dc38243688b00c1fd78924",
+      "schemaHash": "249b1876e81282feba9c6eab9cc3dc8cbe531c8a7e252574a5361514de52d4e1",
       "configVersion": 0,
-      "webSchemaHash": "dbc2ec441ef183e61abfb0f01bff42d55082ecd5b495ad8d042aa9c19a06d0db",
+      "webSchemaHash": "f092ed1b9e5d7fe323d2c1f2148fc0f13e3512a495b3078ac47ea63220862965",
       "overriddenKeys": [],
       "snapshotColumns": [
        "ts",
@@ -21783,7 +21978,7 @@
       "level": "info",
       "code": "MARKER_WRITTEN",
       "ruleId": null,
-      "message": "D00060=0xD304",
+      "message": "D00060=0xB0B6",
       "context": {
        "source": "plc",
        "kind": "marker_written",
@@ -22044,13 +22239,13 @@
      "type": "hello",
      "data": {
       "equipment": "CHK2",
-      "instance": "46c0b30de5064419bc71236c51f61f59",
+      "instance": "ffcac6f945854cbda41a7be532f09b7b",
       "program": "chk-v2",
       "version": "unknown",
       "runMode": "prod",
-      "schemaHash": "a31f444ad3ea4ee26270a944930ecdddfe6307e332dc38243688b00c1fd78924",
+      "schemaHash": "249b1876e81282feba9c6eab9cc3dc8cbe531c8a7e252574a5361514de52d4e1",
       "configVersion": 0,
-      "webSchemaHash": "dbc2ec441ef183e61abfb0f01bff42d55082ecd5b495ad8d042aa9c19a06d0db",
+      "webSchemaHash": "f092ed1b9e5d7fe323d2c1f2148fc0f13e3512a495b3078ac47ea63220862965",
       "overriddenKeys": [],
       "snapshotColumns": [
        "ts",
@@ -22330,7 +22525,7 @@
       "level": "info",
       "code": "MARKER_WRITTEN",
       "ruleId": null,
-      "message": "D00060=0x78C9",
+      "message": "D00060=0xE4BF",
       "context": {
        "source": "plc",
        "kind": "marker_written",
@@ -22439,7 +22634,7 @@
     {
      "type": "run_start",
      "data": {
-      "runId": "e0850b4c1d75",
+      "runId": "4e58425c8221",
       "recipeName": null,
       "by": "web",
       "name": "Ti 증착",
@@ -22952,7 +23147,7 @@
         "index": 1,
         "total": 12,
         "t": 1760000005.3425,
-        "run_id": "e0850b4c1d75"
+        "run_id": "4e58425c8221"
        }
       }
      }
@@ -23042,7 +23237,7 @@
         "total": 12,
         "elapsed_s": 3.0,
         "t": 1760000008.3425,
-        "run_id": "e0850b4c1d75"
+        "run_id": "4e58425c8221"
        }
       }
      }
@@ -23071,7 +23266,7 @@
         "index": 2,
         "total": 12,
         "t": 1760000008.3425,
-        "run_id": "e0850b4c1d75"
+        "run_id": "4e58425c8221"
        }
       }
      }
@@ -23177,7 +23372,7 @@
         "total": 12,
         "elapsed_s": 7.0,
         "t": 1760000015.3425,
-        "run_id": "e0850b4c1d75"
+        "run_id": "4e58425c8221"
        }
       }
      }
@@ -23209,7 +23404,7 @@
         "index": 3,
         "total": 12,
         "t": 1760000015.3425,
-        "run_id": "e0850b4c1d75"
+        "run_id": "4e58425c8221"
        }
       }
      }
@@ -23360,7 +23555,7 @@
         "total": 12,
         "elapsed_s": 7.0,
         "t": 1760000022.3425,
-        "run_id": "e0850b4c1d75"
+        "run_id": "4e58425c8221"
        }
       }
      }
@@ -23396,7 +23591,7 @@
         "index": 4,
         "total": 12,
         "t": 1760000022.3425,
-        "run_id": "e0850b4c1d75"
+        "run_id": "4e58425c8221"
        }
       }
      }
@@ -23481,7 +23676,7 @@
         "total": 12,
         "elapsed_s": 1.0,
         "t": 1760000023.3414583,
-        "run_id": "e0850b4c1d75"
+        "run_id": "4e58425c8221"
        }
       }
      }
@@ -23510,7 +23705,7 @@
         "index": 5,
         "total": 12,
         "t": 1760000023.3414583,
-        "run_id": "e0850b4c1d75"
+        "run_id": "4e58425c8221"
        }
       }
      }
@@ -23796,7 +23991,7 @@
         "total": 12,
         "elapsed_s": 9.3,
         "t": 1760000032.6425,
-        "run_id": "e0850b4c1d75"
+        "run_id": "4e58425c8221"
        }
       }
      }
@@ -23804,7 +23999,7 @@
     {
      "type": "run_end",
      "data": {
-      "runId": "e0850b4c1d75",
+      "runId": "4e58425c8221",
       "result": "error",
       "reasonCode": "ALL_STOP",
       "summary": {
@@ -23928,13 +24123,13 @@
      "type": "hello",
      "data": {
       "equipment": "CHK2",
-      "instance": "279e10241c33423f9b1a561a9ca3bfcf",
+      "instance": "62475216a6e04664b24e239d49eebf7e",
       "program": "chk-v2",
       "version": "unknown",
       "runMode": "prod",
-      "schemaHash": "a31f444ad3ea4ee26270a944930ecdddfe6307e332dc38243688b00c1fd78924",
+      "schemaHash": "249b1876e81282feba9c6eab9cc3dc8cbe531c8a7e252574a5361514de52d4e1",
       "configVersion": 0,
-      "webSchemaHash": "dbc2ec441ef183e61abfb0f01bff42d55082ecd5b495ad8d042aa9c19a06d0db",
+      "webSchemaHash": "f092ed1b9e5d7fe323d2c1f2148fc0f13e3512a495b3078ac47ea63220862965",
       "overriddenKeys": [],
       "snapshotColumns": [
        "ts",
@@ -24214,7 +24409,7 @@
       "level": "info",
       "code": "MARKER_WRITTEN",
       "ruleId": null,
-      "message": "D00060=0x525E",
+      "message": "D00060=0x66FD",
       "context": {
        "source": "plc",
        "kind": "marker_written",
@@ -24323,7 +24518,7 @@
     {
      "type": "run_start",
      "data": {
-      "runId": "d44d8de8432d",
+      "runId": "8f32cae6efc5",
       "recipeName": null,
       "by": "web",
       "name": "Ti 증착",
@@ -24836,7 +25031,7 @@
         "index": 1,
         "total": 12,
         "t": 1760000005.3425,
-        "run_id": "d44d8de8432d"
+        "run_id": "8f32cae6efc5"
        }
       }
      }
@@ -24926,7 +25121,7 @@
         "total": 12,
         "elapsed_s": 3.0,
         "t": 1760000008.3425,
-        "run_id": "d44d8de8432d"
+        "run_id": "8f32cae6efc5"
        }
       }
      }
@@ -24955,7 +25150,7 @@
         "index": 2,
         "total": 12,
         "t": 1760000008.3425,
-        "run_id": "d44d8de8432d"
+        "run_id": "8f32cae6efc5"
        }
       }
      }
@@ -25061,7 +25256,7 @@
         "total": 12,
         "elapsed_s": 7.0,
         "t": 1760000015.3425,
-        "run_id": "d44d8de8432d"
+        "run_id": "8f32cae6efc5"
        }
       }
      }
@@ -25093,7 +25288,7 @@
         "index": 3,
         "total": 12,
         "t": 1760000015.3425,
-        "run_id": "d44d8de8432d"
+        "run_id": "8f32cae6efc5"
        }
       }
      }
@@ -25244,7 +25439,7 @@
         "total": 12,
         "elapsed_s": 7.0,
         "t": 1760000022.3425,
-        "run_id": "d44d8de8432d"
+        "run_id": "8f32cae6efc5"
        }
       }
      }
@@ -25280,7 +25475,7 @@
         "index": 4,
         "total": 12,
         "t": 1760000022.3425,
-        "run_id": "d44d8de8432d"
+        "run_id": "8f32cae6efc5"
        }
       }
      }
@@ -25365,7 +25560,7 @@
         "total": 12,
         "elapsed_s": 1.0,
         "t": 1760000023.3414583,
-        "run_id": "d44d8de8432d"
+        "run_id": "8f32cae6efc5"
        }
       }
      }
@@ -25394,7 +25589,7 @@
         "index": 5,
         "total": 12,
         "t": 1760000023.3414583,
-        "run_id": "d44d8de8432d"
+        "run_id": "8f32cae6efc5"
        }
       }
      }
@@ -25440,7 +25635,7 @@
         "total": 12,
         "elapsed_s": 6.0,
         "t": 1760000029.3404167,
-        "run_id": "d44d8de8432d"
+        "run_id": "8f32cae6efc5"
        }
       }
      }
@@ -25471,7 +25666,7 @@
         "index": 6,
         "total": 12,
         "t": 1760000029.3404167,
-        "run_id": "d44d8de8432d"
+        "run_id": "8f32cae6efc5"
        }
       }
      }
@@ -25537,7 +25732,7 @@
         "total": 12,
         "elapsed_s": 1.0,
         "t": 1760000030.3404167,
-        "run_id": "d44d8de8432d"
+        "run_id": "8f32cae6efc5"
        }
       }
      }
@@ -25571,7 +25766,7 @@
         "index": 7,
         "total": 12,
         "t": 1760000030.3404167,
-        "run_id": "d44d8de8432d"
+        "run_id": "8f32cae6efc5"
        }
       }
      }
@@ -25656,7 +25851,7 @@
         "total": 12,
         "elapsed_s": 1.7,
         "t": 1760000032.0,
-        "run_id": "d44d8de8432d"
+        "run_id": "8f32cae6efc5"
        }
       }
      }
@@ -25664,7 +25859,7 @@
     {
      "type": "run_end",
      "data": {
-      "runId": "d44d8de8432d",
+      "runId": "8f32cae6efc5",
       "result": "error",
       "reasonCode": "PROGRAM_EXIT",
       "summary": {

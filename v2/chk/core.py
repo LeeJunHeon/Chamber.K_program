@@ -31,6 +31,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, Optional
 
 from v2.common.commands import Source
+from v2.common.errsink import report_exc
 from v2.chk import commands as C
 from v2.chk import dev_params as DP
 from v2.chk import targets as TG
@@ -70,6 +71,7 @@ class ChkCore:
         self.targets = None                     # 재고관리 읽기(W-22 G — app 이 붙인다). 공정 시작 전에 새로 읽는다
         self.links = links
         self.on_result = on_result
+        self.on_error = None                    # (where, 예외) — INTERNAL_ERROR 알림(W-29 N, ChkSystem 이 붙인다)
         self.config = config                    # system.ConfigApply(없으면 설정 명령은 UNKNOWN_COMMAND)
         self.writes_allowed = writes_allowed
         self._lock = threading.Lock()
@@ -102,16 +104,17 @@ class ChkCore:
                     r = self._run(kind, args, source, by)
         except Rejected as e:
             r, detail = e.reason, e.detail
-        except Exception:
+        except Exception as e:                    # traceback 로그 + error 사건(W-29 N)
             r = "INTERNAL_ERROR"
+            report_exc(self.on_error, f"core.command:{kind}", e)
         if isinstance(r, Accepted):
             r, detail = None, str(r)
         res = CmdResult(r is None, r, detail)
         if self.on_result:
             try:
                 self.on_result(cid, kind, res, source, by)
-            except Exception:
-                pass
+            except Exception as e:
+                report_exc(self.on_error, "core.on_result", e)
         return res
 
     def _run(self, kind: str, a: dict, source: Source, by: str = "") -> Optional[str]:

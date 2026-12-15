@@ -1261,6 +1261,10 @@ PARAMS: tuple = (
     _p("NAS_TODAY_COPY_SEC", "record", "NAS 오늘 DB 사본 주기", "s", I, 600, 60, 86400, safety=L, apply=RESTART, src=_V2,
        desc="오늘 기록 DB 를 SQLite 백업으로 떠서 'NAS 사본 폴더'로 복사하는 주기입니다.",
        note="SQLite backup API 로 사본을 뜬다."),
+    _p("RECORDER_RECOVER_SEC", "record", "기록 복구 판정 시간", "s", F, 10.0, 1.0, 600.0, safety=L, apply=LIVE, src=_V2,
+       desc="기록 쓰기 실패나 버림 뒤 이 시간 동안 새 문제 없이 다시 저장되면 복구 알림을 한 번 남깁니다. 실패 경고는 "
+            "문제가 처음 생길 때 한 번만 남깁니다.",
+       note="W-29 L. 사건 RECORDER_FAILED(warn)·RECORDER_RECOVERED(info), state.recorder."),
 )
 
 

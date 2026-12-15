@@ -1,6 +1,7 @@
 """기록 (장비 공통) — 제어 흐름을 막지 않는다.
 
 - put_row / put_event 는 큐에 넣기만 한다(가득 차면 버리고 dropped 를 센다 — tick 은 절대 기다리지 않음).
+- 쓰기 실패는 write_errors·last_error 로 센다. 경고·복구 사건은 ChkSystem 이 만든다(W-29 L).
 - 쓰기 스레드: 일별 SQLite(WAL) snap_YYYYMMDD.sqlite 의 snapshot·events 표에 쓴다. 1초마다 commit.
   날이 바뀌면 지난 날을 CSV(snap_YYYYMMDD.csv, utf-8-sig)로 내보내고 보관 기간이 지난 로컬 파일을 지운다 — 따로 스레드에서
   (recorder-csv). 쓰기 스레드가 내보내기를 기다리면 하루치(8만 행)를 내보내는 동안 새 행이 큐에 쌓인다(5-7 오래 켜 두기에서 찾음 —
@@ -66,6 +67,8 @@ class Recorder:
         self.written = 0
         self.nas_copied = 0
         self.nas_failures = 0
+        self.write_errors = 0          # 쓰기 스레드의 실패 수(W-29 L — ChkSystem 이 경고·복구 사건과 state.recorder 로)
+        self.last_error = ""
         self.errors: "collections.deque[str]" = collections.deque(maxlen=ERRORS_KEEP)
         self._db: Optional[sqlite3.Connection] = None
         self._day: Optional[str] = None
@@ -188,6 +191,8 @@ class Recorder:
                     self._db.commit()
                     last_commit = time.monotonic()
             except Exception as e:
+                self.write_errors += 1
+                self.last_error = repr(e)
                 self.errors.append(repr(e))
             finally:
                 if kind is not None:

@@ -39,7 +39,7 @@ import re
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional
 
-from v2.common.transport import Cancelled
+from v2.common.transport import Cancelled, ReadTimeout
 from v2.common.worker import Request, Result, Status, Worker
 from v2.chk.process_steps import MFC_CMD_GUARD_S
 from v2.chk.drivers.readplan import ReadPlan
@@ -113,6 +113,14 @@ def parse_r69(line: str) -> str:
     s = (line or "").strip()
     payload = s[2:] if s.startswith("L0") else (s[1:] if s.startswith("L") else s)
     return "".join(c for c in payload if c in "01")[:4]
+
+
+class NoValidResponse(ReadTimeout):
+    """연결 초기화에서 유효한 응답이 하나도 없음(W-29 M) — Worker 가 1회 다시 하고, 그래도 없으면 끊고 재연결."""
+
+    def __init__(self, detail: str) -> None:
+        super().__init__(b"")
+        self.args = (detail,)
 
 
 class MfcDriver:
@@ -213,6 +221,7 @@ class MfcDriver:
     def _on_connect(self, session) -> None:
         self._last_cmd = -1e9
         self._conn_raw: Dict[int, Optional[str]] = {}    # 연결 때 읽은 원문 — 연결 뒤 컨트롤러 값 읽기가 다시 묻지 않게(W-22 E)
+        valid = 0                                         # 형식이 맞는 응답 수(W-29 M)
         for ch, key in ((CH_AR, "MFC_AR_FS_SCCM"), (CH_O2, "MFC_O2_FS_SCCM")):
             try:
                 ans = self._query(session, f"R{69 + ch}")
@@ -222,10 +231,22 @@ class MfcDriver:
                 raise
             except Exception:
                 v = None
+            valid += v is not None
             if v and v > 0:
                 self.fs[ch], self.fs_source = v, "R70/R71"
             else:
                 self.fs[ch] = self.cfg[key]
+        r69 = None
+        if not valid:                                     # FS 둘 다 응답 없음 — R69(ON/OFF, 읽기만)로 한 번 더 확인
+            try:
+                r69 = self._query(session, "R69")
+            except Cancelled:
+                raise
+            except Exception:
+                r69 = None
+            if len(parse_r69(r69 or "")) != 4:
+                # 응답이 하나도 없는데 설정값 FS 로 '연결됨'이 되면 읽기마다 실패만 쌓인다. 연결 실패로 보고 재연결(W-29 M)
+                raise NoValidResponse("MFC 연결 초기화에 유효한 응답 없음(R70·R71·R69)")
         self._emit("fs", f"FS Ar {self.fs[CH_AR]:g} sccm · O2 {self.fs[CH_O2]:g} sccm ({self.fs_source})")
         self._check_scale(session)
         self.sp_written.clear()                           # '이번 연결에서 확인된 쓴 값' — 새 연결이면 처음부터(5-19 ③ ㉡)
@@ -240,7 +261,7 @@ class MfcDriver:
             self._store_device_sp(n, ans, "연결")
         self._sp_refresh_t = self.clock.monotonic()
         try:                                              # 연결 때 ON/OFF(S51 남은 가스 판단 — 읽기만)
-            self.onoff_at_connect = parse_r69(self._query(session, "R69"))
+            self.onoff_at_connect = parse_r69(r69 if r69 is not None else self._query(session, "R69"))
             self.onoff_bits = self.onoff_at_connect if len(self.onoff_at_connect or "") == 4 else None
         except Cancelled:
             raise
