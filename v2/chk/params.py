@@ -733,6 +733,13 @@ PARAMS: tuple = (
     _p("RFPULSE_RAW_LOG", "rfpulse", "RF Pulse 프레임 원문 기록", "", B, True, safety=L, apply=LIVE,
        desc="RF Pulse 장비와 주고받은 통신 프레임 원문을 남길지 정합니다. 원문은 노트북의 파일에만 씁니다.",
        note="v1 은 NAS 공정 로그에 썼다"),
+    _p("RFPULSE_OFF_RETRY_SEC", "rfpulse", "RF Pulse OFF 미확인 재시도 첫 간격", "s", F, 5.0, 1.0, 600.0, src=_V2,
+       desc="RF Pulse 출력 끄기를 확인하지 못했을 때 끄기를 다시 시도하기까지의 첫 간격입니다. 실패할 때마다 두 배로 늘어나 "
+            "'끊김 기록 간격'까지 커지고, 꺼짐이 확인되거나 RF Pulse 를 다시 켜면 멈춥니다.",
+       note="W-28 I. 켠 적 있을 때(maybe_on)만. 이후 2배씩, 최대 COMM_OUTAGE_LOG_SEC(DC_OFF_RETRY_START_SEC 와 같은 방식)."),
+    _p("RFPULSE_OFF_DEADLINE_SEC", "rfpulse", "RF Pulse OFF 요청 마감", "s", F, 3.0, 1.0, 30.0, src=_V2,
+       desc="RF Pulse 끄기 요청이 이 시간 안에 시작되지 못하면 이번 시도는 실패로 보고, 켠 적이 있으면 다시 시도합니다.",
+       note="W-28 I. 예전 고정값 3 s(rf_off_confirmed deadline)를 설정으로."),
     _p("STOP_RFPULSE_OFF_TIMEOUT_SEC", "stop", "RF Pulse OFF 대기 한도", "s", F, 30.0, 5.0, 120.0,
        src="controller/process_controller.py:1980",
         desc="정지 순서에서 RF Pulse 끄기 결과를 기다리는 한도입니다. 넘으면 기다리지 않고 다음 단계(가스 유량 끄기)로 "

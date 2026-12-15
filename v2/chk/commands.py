@@ -147,6 +147,7 @@ CHK_REASONS: tuple = (
     Reason("PLC_RECONNECTED", "PLC 다시 연결됨", "info"),
     Reason("DC_RECOVERED_SAFE", "DC 복구 뒤 출력 다시 정리", "info"),
     Reason("RFP_RECOVERED_SAFE", "RF Pulse 복구 뒤 출력 정리", "info"),
+    Reason("IG_RECOVERED_SAFE", "Ion Gauge 복구 뒤 Filament 정리", "info"),
     Reason("MV_INTERLOCK_BLIP", "MV 인터락 잠깐 꺼짐", "info"),
     Reason("COMM_LONG_OUTAGE", "장비 연결 오래 끊김", "info"),
     Reason("LINK_STALE", "장비 값이 오래됨", "info"),
@@ -307,8 +308,9 @@ COMMANDS: tuple = (
       v1="ALL_STOP"),
     C("BUZZ_STOP", "부저 정지", (WEB, HMI), "operator", (ANY_STATE,), ("PLC_LINK_UP",), v1="BuzzStop 버튼",
         desc="PLC 의 부저 정지 출력을 켠다. PLC 통신이 없으면 거부되고, 공정 중에 누르면 공정 기록에 남는다."),
-    C("HEATER_STOP", "히터 정지", (WEB, HMI), "operator", (ANY_STATE,), ("PLC_LINK_UP",),
-      desc="히터 레시피를 멈추고 RUN 을 0 으로 한다. 공정이 히터를 쓰는 중이면 공정도 중단한다(이상이 아닌 사용자 정지 USER_STOP)"),
+    C("HEATER_STOP", "히터 정지", (WEB, HMI), "operator", (ANY_STATE,), (),
+      desc="히터 레시피를 멈추고 RUN 을 0 으로 한다. 공정이 히터를 쓰는 중이면 공정도 중단한다(이상이 아닌 사용자 정지 USER_STOP). "
+           "PLC 가 끊겨 있어도 받고, RUN=0 은 PLC 가 돌아오면 쓴다(W-28 K)"),
     # 공정
     C("PROCESS_START", "수동 공정 시작", (WEB,), "operator", IDLE_STATES,
       ("NOT_RUNNING", "NO_RECIPE_LOADED", "PLC_FRESH", "MV_OPEN", "MV_ITL_ON", "NO_HEATER_GAS", "IG_FOR_BASE", "RECIPE_VALID"),
@@ -364,8 +366,9 @@ COMMANDS: tuple = (
       v1="RECIPE_HEATER_RUN",
         desc="히터 레시피를 검사한 뒤 첫 스텝부터 실행한다. 가스를 고르면 가스·압력을 먼저 준비한 뒤 시작하며, 히터 인터락이 정상이 아니거나 히터 이상이거나 공정이 히터를 쓰는 중이면 "
              "거부된다."),
-    C("HEATER_RECIPE_STOP", "히터 레시피 정지", (WEB,), "operator", (ANY_STATE,), ("PLC_LINK_UP",),
-      desc="레시피가 없어도 안전하게 끝낸다(RUN=0·램프 복구·SV=PV, v1 main.py:1953)", v1="RECIPE_HEATER_STOP"),
+    C("HEATER_RECIPE_STOP", "히터 레시피 정지", (WEB,), "operator", (ANY_STATE,), (),
+      desc="레시피가 없어도 안전하게 끝낸다(RUN=0·램프 복구·SV=PV, v1 main.py:1953). PLC 가 끊겨 있어도 받고, RUN=0 은 "
+           "PLC 가 돌아오면 쓴다(W-28 K)", v1="RECIPE_HEATER_STOP"),
     C("HEATER_RECIPE_HOLD", "히터 레시피 일시정지/재개", (WEB,), "operator", (ANY_STATE,), ("HEATER_RECIPE_ACTIVE",),
       (_a("on", "bool"),), v1="HEATER_RECIPE_HOLD",
         desc="실행 중인 히터 레시피를 일시정지하거나 재개한다. 일시정지 동안 레시피 시계(SOAK 남은 시간 포함)가 멈추고 승온 중이면 목표를 지금 위치에 세우며, 히터는 켜진 채 유지된다."),
@@ -743,6 +746,7 @@ REASON_HELP: dict = {
     "PLC_RECONNECTED": "끊겼던 PLC 연결이 돌아왔습니다.",
     "DC_RECOVERED_SAFE": "DC Power 통신이 돌아와 출력을 다시 껐습니다.",
     "RFP_RECOVERED_SAFE": "RF Pulse 통신이 돌아와 출력을 다시 껐습니다.",
+    "IG_RECOVERED_SAFE": "Ion Gauge 통신이 돌아와, 끊김으로 중단한 공정이 켠 Filament 를 껐습니다.",
     "MV_INTERLOCK_BLIP": "MV 인터락이 잠깐 꺼졌다가 바로 돌아왔습니다. 공정은 계속합니다.",
     "COMM_LONG_OUTAGE": "장비와 연결이 오래 끊겨 있습니다. 케이블과 장비 전원을 확인하세요.",
     "LINK_STALE": "장비 값을 새로 받지 못해 화면 조작을 잠갔습니다.",

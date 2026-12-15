@@ -11,7 +11,7 @@ from v2.chk import params as P
 from v2.chk import safety_rules as SR
 from v2.chk import web_schema as W
 
-PINNED = (26, "0464f14dbaeaf2a292c39188b24152f2eb26beb54ec7c8bf212b66a05475bf90")
+PINNED = (27, "4749bc474e1e3a55baf45a586dda3acff98814b02ec8b7c5df1ea6fce03c748c")
 TOP = ["version", "hash", "paramSchemaHash", "configVersion", "overriddenKeys", "params", "crossRules", "dropped", "commands", "preconditions",
        "reasons", "plcButtons", "recipe", "blocks", "manual", "devParams", "adjust", "stopSequence", "allStopSequence", "states", "events",
        "eventKinds", "eventSources", "paramGroups", "snapshot"]

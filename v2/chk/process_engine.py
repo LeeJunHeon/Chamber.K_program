@@ -151,8 +151,15 @@ class ProcessEngine:
         self.rfc = RfControl(cfg, plc, self._dev_msg, on_refp=self._refp_event)
         self.filament_by_process = False
         self.dc_on = self.rf_on = self.rfp_on = False     # 이번 행에서 출력 명령을 냈다(v1 is_dc_on·is_rf_on·is_rfpulse_on)
+        # W-28 H — 파워 끄기 블록의 OFF 가 확인될 때까지 dc_on·rfp_on 을 내리지 않는다(정지 순서 4·5단계·S30·S34C 유지).
+        # 결과는 드라이버 스레드가 off_result 에 남기고 1초 처리(on_row)가 반영한다(드라이버 스레드에서 공정 잠금을 잡지 않게)
+        self.off_pending = {"dc": False, "rfp": False}
+        self.off_gen = {"dc": 0, "rfp": 0}
+        self.off_result: Dict[str, tuple] = {}
+        self.off_warned = {"dc": False, "rfp": False}
         self.comm_aborted = False
         self.dc_comm_aborted = self.rfp_comm_aborted = False   # 끊김으로 중단 — 링크 복구 때 OFF 다시(S30·S34C 해제)
+        self.ig_comm_aborted = False                           # S39B 로 중단 — IG 가 돌아오면 공정이 없을 때 Filament OFF(W-28 J)
         self._next_tick_mono = 0.0
         self._settle_pending = False
         self.power: Dict[str, Any] = {}
@@ -836,6 +843,25 @@ class ProcessEngine:
             self._emit(ProcEvent("warn", f"정상 끝 정지에서 뺀 단계로 남긴 출력: {', '.join(left)}", "OUTPUTS_LEFT_ON",
                                  {"outputs": list(left), "left": dict(left), "skip": sorted(sk), "level": "info"}))
 
+    def _filament_left(self) -> None:
+        """W-28 J — 이 공정이 켠 Filament 의 OFF 가 run_end 때 확인되지 않았으면(IG 끊김·아직 켜짐) 소유를 버리지 않고 남긴
+        출력으로 옮긴다. 다음 STOP(공정 밖 정리)·다음 공정의 정지 순서 1단계가 끄고, IG 가 꺼짐을 읽으면 1초 처리에서 지운다."""
+        if not self.filament_by_process or "filament" in self.left:
+            return
+        v = self.last_view
+        fresh = v is not None and v.q("ig") in ("ok", "late")
+        if fresh and v.get("ig.filament") is False:
+            return                                                 # 꺼짐 확인
+        self.left["filament"] = True
+        if not fresh:
+            self._emit(ProcEvent("warn", "IG 통신이 없어 Filament 꺼짐을 확인하지 못함. 남긴 출력으로 두고 STOP 이나 다음 공정에서 끔",
+                                 "OUTPUTS_LEFT_ON", {"outputs": ["filament"], "left": {"filament": True}, "level": "warn"}))
+
+    def _prune_left_filament(self, view) -> None:
+        """남긴 Filament 를 IG 가 꺼짐으로 읽으면 남긴 출력에서 지운다(IG 통신이 살아 있을 때만 — 끊긴 동안은 그대로)."""
+        if "filament" in self.left and view is not None and view.q("ig") in ("ok", "late") and view.get("ig.filament") is False:
+            self.left.pop("filament", None)
+
     def _cleanup_left(self) -> bool:
         """공정 밖 STOP — 남긴 것 중 지금도 켜진 것만 고정 정지 순서로. 정리 중 STOP 은 무시. 정리했으면 True."""
         if self.cleaning:
@@ -935,6 +961,7 @@ class ProcessEngine:
             else:
                 self.left = {}                                     # 정지 순서 전체 — 남긴 것도 함께 꺼졌다
             self.end_skip = ()
+            self._filament_left()
             self._block_end("ok" if kind_ == "done" else kind_, code)
             end = {"name": self.run_name, "status": kind_, "reason": code, "summary": self.run_summary()}
             if self.manual:                               # 수동 조작의 말(5-21 ③) — 사유 코드는 그대로
@@ -1096,6 +1123,10 @@ class ProcessEngine:
         self.end_kind = self.end_code = None
         self.row_is_process, self.comm_aborted, self.filament_by_process = True, False, False
         self.dc_on = self.rf_on = self.rfp_on = False
+        self.off_pending, self.off_result = {"dc": False, "rfp": False}, {}
+        self.off_warned = {"dc": False, "rfp": False}
+        for k in self.off_gen:
+            self.off_gen[k] += 1                        # 지난 행의 OFF 결과가 이번 행 플래그를 내리지 않게
         self.power, self.base = {}, {}
         self.settle_track = None
         self.revision, self.paused, self.exec_log = 1, None, []
@@ -1240,6 +1271,8 @@ class ProcessEngine:
             now = self.clock.monotonic()
             self.last_view = view
             self._zero_track(view, now)
+            self._check_power_off()
+            self._prune_left_filament(view)
             if self._settle_pending and self.state in ("DONE", "ABORTED"):
                 self._settle_pending = False
                 self._set_state("LOADED" if self.rows else "IDLE")
@@ -1621,8 +1654,10 @@ class ProcessEngine:
         if not cur.issued:
             cur.issued = True
             self.dcc.stop()
-            self.dc.output_off_confirmed()
-            self.dc_on = False
+            if self.dc_on:                              # 켠 출력 — 꺼짐 확인 뒤에만 dc_on 을 내린다(W-28 H)
+                self.dc.output_off_confirmed(on_done=self._off_watch("dc"))
+            else:
+                self.dc.output_off_confirmed()
         return "next" if now - cur.t0 >= POWER_STOP_SETTLE_S else "wait"
 
     def _h_rf_stop(self, r, s, cur, view, now):
@@ -1636,9 +1671,54 @@ class ProcessEngine:
     def _h_rfp_stop(self, r, s, cur, view, now):
         if not cur.issued:
             cur.issued = True
-            self.rfp.rf_off_confirmed()
-            self.rfp_on, self.rfp_target = False, None
+            if self.rfp_on:                             # 켠 출력 — 꺼짐 확인 뒤에만 rfp_on 을 내린다(W-28 H)
+                self.rfp_started, self.rfp_target = False, None    # 공정 중 수정은 끄는 동안 받지 않음(ADJUST_BUSY)
+                self.rfp.rf_off_confirmed(on_done=self._off_watch("rfp"))
+            else:
+                self.rfp.rf_off_confirmed()
         return "next" if now - cur.t0 >= POWER_STOP_SETTLE_S else "wait"
+
+    # ── 파워 끄기 확인(W-28 H) ──
+    def _off_watch(self, dev: str):
+        """파워 끄기 블록의 OFF 요청 — 결과를 기다릴 표시를 세우고, 드라이버가 부를 on_done 을 돌려준다."""
+        self.off_gen[dev] += 1
+        gen = self.off_gen[dev]
+        self.off_pending[dev], self.off_warned[dev] = True, False
+
+        def done(*res) -> None:                         # DC: (name, reason, results) · RF Pulse: Result
+            if len(res) == 1:
+                r = res[0]
+                reason = None if r.status == "ok" else ("BENCH_READ_ONLY" if r.status == "rejected" else (r.reason or r.status))
+            else:
+                reason = res[1]
+            self.off_result[dev] = (gen, reason)
+        return done
+
+    def _power_on_mark(self, dev: str) -> None:
+        """그 장비를 다시 켠다 — 기다리던 OFF 결과는 이제 이 플래그와 상관없다."""
+        self.off_gen[dev] += 1
+        self.off_pending[dev] = False
+        self.off_result.pop(dev, None)
+
+    def _check_power_off(self) -> None:
+        """1초 처리 — OFF 가 확인되면(결과 성공이거나 드라이버 maybe_on 이 내려감) 플래그를 내리고, 확인 실패면 경고 한 번
+        (드라이버가 다시 끄는 동안 플래그는 그대로 — 정지 순서 4·5단계와 S30·S34C 가 그 장비를 계속 본다)."""
+        for dev, drv, code, name in (("dc", self.dc, "DC_OFF_UNCONFIRMED", "DC"),
+                                     ("rfp", self.rfp, "RFP_OFF_UNCONFIRMED", "RF Pulse")):
+            if not self.off_pending[dev]:
+                continue
+            res = self.off_result.pop(dev, None)
+            ok = res is not None and res[0] == self.off_gen[dev] and res[1] in (None, "BENCH_READ_ONLY")
+            if res is not None and res[0] == self.off_gen[dev] and not ok and not self.off_warned[dev]:
+                self.off_warned[dev] = True
+                self._emit(ProcEvent("warn", f"{name} OFF 확인 안 됨. 꺼질 때까지 자동으로 다시 끄고, 정지 순서와 끊김 감시는 "
+                                             "그대로 둠", code, {"why": res[1], "level": "warn"}))
+            if ok or not getattr(drv, "maybe_on", False):
+                self.off_pending[dev] = False
+                if dev == "dc":
+                    self.dc_on = False
+                else:
+                    self.rfp_on = False
 
     def _h_rf_ramp_off(self, r, s, cur, view, now):
         """파워 끄기 블록의 RF — 정지 순서와 같은 처리기(RF_RAMP_DOWN → RF_SAFE_OFF)를 따로 스레드에서(tick 을 막지 않음)."""
@@ -2172,6 +2252,7 @@ class ProcessEngine:
                     self.dcc.retarget(dc_w)
                 else:
                     self.dc_on = True
+                    self._power_on_mark("dc")
                     self.dcc.start(dc_w, tick=nt)
             if rf_w > 0:
                 self.cur_vals["rf.power"] = rf_w
@@ -2183,6 +2264,7 @@ class ProcessEngine:
                                    float(p.get("rf_param", self.cfg["RF_CAL_GAIN"]) or 1.0))
             if rfp_w > 0:
                 self.rfp_on, self.rfp_target = True, rfp_w
+                self._power_on_mark("rfp")
                 self.cur_vals.update({"rfpulse.power": rfp_w, "rfpulse.freq_hz": fhz, "rfpulse.duty": duty})
                 def done(name, reason, results):
                     pw["rfp"] = reason is None

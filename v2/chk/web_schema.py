@@ -109,11 +109,14 @@
                 버전 25(W-25): 새 설정 RF_UNCOMMANDED_GRACE_SEC(RF 끈 뒤 명령 없는 출력 유예), 사유 MFC_COMM_LOSS 를 지우고 S52 는
                 MFC_COMM_LOST, 사유 POWER_SETTINGS·사건(장비 노트북 전원 설정·읽기 실패), '두절' → '끊김'(설정 이름·설명·규칙 이름),
                 params[].unused(아무 동작도 하지 않는 설정 — 평소 보기에서 숨김), S10 에 셔터 닫기
-                버전 26(W-27~W-29): 안전 구조·끄기 보장 — 새 설정 TICK_STALL_ALL_STOP_SEC·INTERNAL_ERROR_ALL_STOP_COUNT 등,
+                버전 26(W-27): 안전 구조 — 새 설정 TICK_STALL_ALL_STOP_SEC·INTERNAL_ERROR_ALL_STOP_COUNT,
                 사유 PROGRAM_INTERNAL_ERROR(공정 중단)·STOP_NOT_STARTED·STOP_SEQUENCE_STUCK(STOP 응답)·TICK_STALLED·THREAD_DIED·
                 INTERNAL_ERROR_REPEATED·INTERNAL_ERROR_RECOVERED·RECIPE_RECHECK_FAILED·LOCK_BUSY·RULE_ACTION_FAILED,
                 사건 종류 app internal_error·internal_recovered·internal_error_repeated·tick_stalled·thread_died
                 (source app, level error — 프로그램 자체 오류)
+                버전 27(W-28): 끄기 보장 — 새 설정 RFPULSE_OFF_RETRY_SEC·RFPULSE_OFF_DEADLINE_SEC, 사유 IG_RECOVERED_SAFE,
+                사건 종류 rfp off_unverified·off_retry_stop, HEATER_STOP·HEATER_RECIPE_STOP 조건에서 PLC_LINK_UP 을 뺌
+                (PLC 끊김에도 받는다), 정지 순서 4·5단계 조건 문구(행이 쓰거나 켜졌을 수 있으면)
   crossRules    키 사이 규칙 설명 · dropped v2 에서 뺀 v1 키
   commands      명령(종류·경로·역할·허용 상태·조건·인자·benchOk) · preconditions · reasons(사유 코드) · plcButtons.
                 benchOk = bench(장비 쓰기 금지)에서도 받는 명령 — false 인 명령은 bench 에서 BENCH_READ_ONLY 로 거부된다
@@ -152,7 +155,7 @@ from v2.chk import recipe as RC
 from v2.chk import safety_rules as SR
 from v2.chk import snapshot_fields as SF
 
-EXPORT_VERSION = 26
+EXPORT_VERSION = 27
 
 # 웹이 받는 공정 기록 이벤트(ProcEvent kind → data 키) — 웹 단계에서 그대로 event·run_* 메시지로 올린다
 EVENTS: tuple = (
@@ -325,7 +328,9 @@ EVENT_DESC: Dict[tuple, str] = {
     ("rfp", "retry"): "RF Pulse 가 응답하지 않거나 거부해 명령을 다시 보냈습니다.",
     ("rfp", "adjusted"): "공정 중 바꾼 RF Pulse 값을 장비에 적용했습니다.",
     ("rfp", "off_confirmed"): "RF Pulse 출력이 꺼진 것을 확인했습니다.",
-    ("rfp", "off_unconfirmed"): "RF Pulse 꺼짐을 확인하지 못했습니다. 장비 앞면을 확인하세요.",
+    ("rfp", "off_unconfirmed"): "RF Pulse 꺼짐을 확인하지 못해 통신되면 다시 끕니다. 이어지면 장비 앞면을 확인하세요.",
+    ("rfp", "off_unverified"): "이번 실행에서 RF Pulse 를 켠 적이 없어 꺼짐 확인을 생략했습니다.",
+    ("rfp", "off_retry_stop"): "RF Pulse 를 다시 켜서 꺼짐 재시도를 멈췄습니다.",
     ("ig", "identity_ok"): "Ion Gauge 응답을 확인했습니다.",
     ("ig", "filament_sent"): "Filament 켜기·끄기 명령을 보냈습니다.",
     ("ig", "filament_result"): "Filament 가 실제로 켜지거나 꺼졌는지 확인했습니다.",
@@ -431,6 +436,7 @@ EVENT_KINDS: tuple = (
     ("rfp", "csr_recovery", "명령 응답 복구", _D), ("rfp", "config_readback", "설정 되읽기", _D),
     ("rfp", "read_plan", "읽기 계획", _D), ("rfp", "retry", "다시 시도", _D), ("rfp", "adjusted", "공정 중 수정 적용", _D),
     ("rfp", "off_confirmed", "꺼짐 확인", _D), ("rfp", "off_unconfirmed", "꺼짐 미확인", _M),
+    ("rfp", "off_unverified", "꺼짐 확인 생략", _D), ("rfp", "off_retry_stop", "꺼짐 재시도 멈춤", _D),
     ("ig", "identity_ok", "장비 식별", _D), ("ig", "filament_sent", "Filament 명령", _D),
     ("ig", "filament_result", "Filament 결과", _M), ("ig", "parse_error", "응답 해석 실패", _D),
 ) + tuple(x for w in _WORKERS for x in (

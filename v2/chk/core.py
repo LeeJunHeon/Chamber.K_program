@@ -48,6 +48,10 @@ class CmdResult:
     detail: str = ""                # 사람이 읽는 거부 이유(없으면 "") — cmd_result.detail·로컬 /api/v1/command
 
 
+class Accepted(str):
+    """_run 이 성공과 함께 사람이 읽는 문구를 돌려줄 때(W-28 K — 'PLC 끊김. 복구되면 히터를 끔')."""
+
+
 class Rejected(Exception):
     """_run 안에서 사유 코드와 이유 문구를 함께 돌려줄 때."""
 
@@ -100,6 +104,8 @@ class ChkCore:
             r, detail = e.reason, e.detail
         except Exception:
             r = "INTERNAL_ERROR"
+        if isinstance(r, Accepted):
+            r, detail = None, str(r)
         res = CmdResult(r is None, r, detail)
         if self.on_result:
             try:
@@ -281,15 +287,21 @@ class ChkCore:
         st = h.st
         if kind not in ("HEATER_STOP", "HEATER_RECIPE_STOP", "HEATER_GAS_RELEASE") and not c["HEATER_ENABLED"]:
             return "HEATER_DISABLED"
-        if not self._plc_up() and kind not in ("HEATER_GAS_RELEASE",):
+        plc_up = self._plc_up()
+        if not plc_up and kind not in ("HEATER_GAS_RELEASE", "HEATER_STOP", "HEATER_RECIPE_STOP"):
             return "LINK_DOWN"
+        # W-28 K — 끄는 쪽(HEATER_STOP·HEATER_RECIPE_STOP)은 PLC 가 끊겨도 받는다: 레시피는 바로 멈추고 RUN=0 은
+        # plc.heater_run(False) 의 보류 쓰기로 링크가 돌아오면 쓴다
+        done = None if plc_up else Accepted("PLC 끊김. 복구되면 히터를 끔")
         owned = p.uses_heater and (p.active or p.state == "STOPPING")
         if kind == "HEATER_STOP":
             h.recipe_stop("사용자 정지")
             h.manual_off()
             if owned:
-                p.stop()
-            return None
+                why = p.stop()
+                if why:
+                    return why
+            return done
         if kind in ("HEATER_ON", "HEATER_RECIPE_RUN", "HEATER_SV", "HEATER_OFF") and owned:
             return "HEATER_OWNED_BY_PROCESS"
         if kind == "HEATER_RECIPE_RUN" and (p.active or p.state == "STOPPING") and getattr(p, "list_uses_heater", False):
@@ -348,7 +360,7 @@ class ChkCore:
             # 레시피가 없어도 v1 처럼 안전 종료(RUN=0·램프 복구·SV=PV). 공정이 히터를 쓰는 중이어도 v1 은 그대로 끄고
             # 공정은 중단하지 않는다(main.py:1952-1953 — 소유 검사 없음)
             h.recipe_stop("사용자 정지")
-            return None
+            return done
         if not h.recipe_running:
             return "HEATER_RECIPE_NOT_RUNNING"
         if kind == "HEATER_RECIPE_HOLD":

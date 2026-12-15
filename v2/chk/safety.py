@@ -26,6 +26,7 @@ from __future__ import annotations
 import dataclasses
 
 import collections
+import threading
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional
@@ -66,7 +67,7 @@ IMPLEMENTED_IN: Dict[str, str] = {
     "S33B": "engine", "S34A": "engine", "S34B": "engine", "S34C": "engine + ChkSafety.recover_after_comm_loss(복구 때 RFP_SAFE_OFF)", "S34D": "engine(event rfp_start_failed)",
     "S35": "recipe.check_process_row + drivers/rfpulse.py 되읽기", "S36": "next:ProcessEngine(state:POWER_WAIT)",
     "S37": "next:ProcessEngine(state:PRESSURE_SP1)", "S38A": "engine", "S38B": "engine",
-    "S39A": "next:ProcessEngine(state:BASE_WAIT)", "S39B": "engine", "S39C": "next:ProcessEngine(state:BASE_WAIT)",
+    "S39A": "next:ProcessEngine(state:BASE_WAIT)", "S39B": "engine + ChkSafety._recover_ig(복구 때 IG_FILAMENT_OFF)", "S39C": "next:ProcessEngine(state:BASE_WAIT)",
     "S40": "check_shutdown", "S41": "engine(event shutdown)", "S42": "commands.check_command",
     "S43": "transport.PortGuard·worker.Backoff", "S44": "SafetyEngine 발동·해제 1회씩(웹 서버가 챗으로)", "S45": "params.CROSS_RULES X22",
     "S46": "on_hold", "S47": "recipe.check_process_row", "S48": "config_store.apply",
@@ -138,6 +139,7 @@ class SimpleProcess:
     comm_aborted: bool = False
     dc_comm_aborted: bool = False
     rfp_comm_aborted: bool = False
+    ig_comm_aborted: bool = False
     heater_gas_state: str = "IDLE"
     dc_ramp: Optional[bool] = None      # None 이면 상태 이름으로(POWER_WAIT 이고 유지 중이 아님)
     rf_ramp: Optional[bool] = None
@@ -281,6 +283,11 @@ def _s34c_acts(v, ctx):
     return [Act("RFP_SAFE_OFF"), _abort("RFP_COMM_LOST")]
 
 
+def _s39b_acts(v, ctx):
+    ctx.ig_comm_aborted = True                     # W-28 J — 끊긴 IG 에 Filament OFF 가 닿지 않았을 수 있다: 돌아오면 공정이 없을 때 끈다
+    return [_abort("IG_COMM_LOST")]
+
+
 def _dev_ge(set_v, actual, ratio):
     """RF Pulse 순방향 이탈 — v1 RFpulse.py:1245 diff >= tol(경계 포함)."""
     if set_v is None or actual is None:
@@ -394,7 +401,7 @@ def build_rules(cfg: Dict[str, Any]) -> List[LiveRule]:
           states=ACT, applies=lambda c: c.watching("pressure"), block="mfc"),
         L("S52", "abort", "tick", _age_ge(C, "mfc", "MFC_COMM_LOSS_ABORT_SEC"), _fixed(_abort("MFC_COMM_LOST")), states=ACT),
         L("S39B", "abort", "tick", _age_ge(C, "ig", "IG_COMM_LOSS_ABORT_SEC", skip_suppressed=True),
-          _fixed(_abort("IG_COMM_LOST")), states=ACT, applies=lambda c: c.block_type == "base_wait"),
+          _s39b_acts, states=ACT, applies=lambda c: c.block_type == "base_wait"),
         L("S49", "abort", "tick", g("rfp.itl_open"), _fixed(Act("RFP_SAFE_OFF"), _abort("RFP_FAULT")), states=ACT,
           applies=lambda c: c.uses_rfp, block="rfp"),
         # 이벤트
@@ -450,6 +457,8 @@ class ChkSafety:
         self.residual: List[tuple] = []           # S51 조치 기록 (장비, 코드, 조치) — 실행당 장비별 한 번뿐(늘지 않음)
         self.engine.all_stop_fallback_steps = self.all_stop_fallback_steps
         self._stuck_rows = 0
+        self._s10_lock = threading.Lock()         # 링크 복구 이벤트(PLC 스레드)와 1초 확인(tick 스레드)이 S10 을 두 번 돌리지 않게
+        self.s10_pending = False                  # W-28 G — 정지 순서·공정 중에 PLC 가 돌아옴: 공정이 끝나면 S10 한 번
 
     # ── 연결 고리 ──
     def on_poll(self, poll) -> None:
@@ -466,6 +475,7 @@ class ChkSafety:
         self.first_read(v)
         self.engine.evaluate("tick", v.t, v, self.process)
         self.recover_after_comm_loss(v)
+        self.s10_after_stop(v)
         self.check_stuck()
         stale = self.cfg["HEATER_STALE_SEC"]
         self.locks = {b for b in DEVICE_BLOCKS
@@ -476,7 +486,40 @@ class ChkSafety:
                 "link_up": "plc_link_up"}.get(getattr(e, "kind", ""))
         if name and type(e).__name__ == "PlcEvent":
             last = self.plc.last
-            self.event(name, View.from_poll(last) if last is not None else View({}, self.clock.wall(), {}, {}))
+            v = View.from_poll(last) if last is not None else View({}, self.clock.wall(), {}, {})
+            if name == "plc_link_up":
+                self.link_up_event(v)
+            else:
+                self.event(name, v)
+
+    # ── S10 — PLC 복구 뒤 안전 재적용(W-28 G) ──
+    S10_STATES = frozenset({"IDLE", "LOADED", "ABORTED"})
+
+    def link_up_event(self, v: View) -> List[str]:
+        """PLC 링크 복구. 끊김으로 중단했는데 아직 정지 순서·공정 중이면(S10 이 돌 수 없는 상태) 기억해 두고, 공정이 끝난 뒤
+        1초 확인(s10_after_stop)에서 한 번 돌린다 — 정지 순서 중 PLC 로 보낸 셔터·RF·히터·가스 밸브 끄기는 끊긴 PLC 에
+        닿지 않았을 수 있다."""
+        with self._s10_lock:
+            p = self.process
+            fired = self.event("plc_link_up", v)
+            if "S10" not in fired and getattr(p, "comm_aborted", False):
+                self.s10_pending = True
+            elif "S10" in fired:
+                self.s10_pending = False
+            return fired
+
+    def s10_after_stop(self, v: View) -> bool:
+        """정지 순서·공정 중에 PLC 가 돌아왔던 경우 — 공정이 끝나(IDLE·LOADED·ABORTED, 정지 순서 없음) PLC 가 살아 있으면 S10 한 번."""
+        if not self.s10_pending:
+            return False
+        p = self.process
+        if not getattr(p, "comm_aborted", False):
+            self.s10_pending = False                  # 다른 경로(링크 복구 이벤트)가 이미 돌렸다
+            return False
+        if p.state not in self.S10_STATES or self.engine.stopping or not getattr(self.plc, "link_up", False):
+            return False
+        last = self.plc.last
+        return "S10" in self.link_up_event(View.from_poll(last) if last is not None else v)
 
     def on_rfp_start_done(self, name, reason, results) -> None:
         if reason and reason != "BENCH_READ_ONLY":
@@ -528,6 +571,31 @@ class ChkSafety:
             self.notifications.append({"level": "info", "code": code, "detail": f"통신 복구 → {act}"})
             self.engine._emit(SafetyEvent("released", rule, code, f"통신 복구 → {act}", "info", self.clock.wall()))
             self.engine._do(Act(act), rule, self.clock.wall())
+        self._recover_ig(v)
+
+    def _recover_ig(self, v: View) -> None:
+        """S39B(베이스 대기 중 IG 끊김)로 중단한 뒤 IG 읽기가 돌아오면 — 공정이 없을 때 Filament OFF(IG 가 꺼짐을 확인해
+        filament_result 로 알린다) + IG_RECOVERED_SAFE. 정지 순서 중이면 끝날 때까지 기다리고, 새 공정이 진행 중이면 생략
+        (새 공정이 주인)."""
+        p = self.process
+        if not getattr(p, "ig_comm_aborted", False) or v.q("ig") not in FRESH:
+            return
+        if p.state == "STOPPING" or self.engine.stopping:
+            return                                         # 정지 순서가 끝난 뒤 다시 본다
+        p.ig_comm_aborted = False
+        code = "IG_RECOVERED_SAFE"
+        if p.active:
+            self.notifications.append({"level": "info", "code": code, "detail": "공정 진행 중이라 Filament 끄기 생략"})
+            return
+        if v.get("ig.filament"):
+            detail = "IG 통신 복구 → Filament OFF"
+            self.notifications.append({"level": "warn", "code": code, "detail": detail})
+            self.engine._emit(SafetyEvent("released", "S39B", code, detail, "warn", self.clock.wall()))
+            self.engine._do(Act("IG_FILAMENT_OFF"), "S39B", self.clock.wall())
+        else:
+            detail = "IG 통신 복구, Filament 는 이미 꺼짐"
+            self.notifications.append({"level": "info", "code": code, "detail": detail})
+            self.engine._emit(SafetyEvent("released", "S39B", code, detail, "info", self.clock.wall()))
 
     # ── S51 시작 때 남은 출력 정리 ──
     def _s51(self, level: str, code: str, detail: str, act: Optional[str] = None, dev: str = "") -> None:
@@ -666,10 +734,13 @@ class ChkSafety:
         drop = set(skip or ()) - set(SR.END_STOP_MUST_KEEP)
         order = [s for s in SR.STOP_SEQUENCE if s.no not in drop]
         left = getattr(p, "left_on", lambda item: False)       # 앞 행·지난 공정이 남긴 것(아직 그대로인 것)도 함께 정리
+        # 4·5 = 행이 그 장비를 씀 OR 출력 명령 플래그(OFF 확인 전까지 서 있다) OR 드라이버가 켜졌을 수 있다고 봄(W-28 H)
+        dc_on = lambda: bool(getattr(p, "uses_dc", False) or getattr(p, "dc_on", False) or getattr(self.dc, "maybe_on", False))
+        rfp_on = lambda: bool(getattr(p, "uses_rfp", False) or getattr(p, "rfp_on", False)
+                              or getattr(self.rfp, "maybe_on", False))
         steps = self._steps(order, {"1": lambda: p.filament_by_process or left("filament"),
                                     "3": lambda: p.uses_heater or left("heater"),
-                                    "4": lambda: bool(getattr(p, "dc_on", False)),
-                                    "5": lambda: bool(getattr(p, "rfp_on", False)), "6": rf_on}, {})
+                                    "4": dc_on, "5": rfp_on, "6": rf_on}, {})
         return self._plc_lost_steps(steps)
 
     def _plc_lost_steps(self, steps: List[Step]) -> List[Step]:

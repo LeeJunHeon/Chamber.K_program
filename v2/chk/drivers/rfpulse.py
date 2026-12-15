@@ -14,6 +14,9 @@ START(v1 순서·대기, RFpulse.py:925-960): 14 Host → 1 RF OFF(사전) → 2
   되읽기는 요청한 항목만 판정, 질의 1회 재시도, 요청 안 한 항목의 실패는 무시(v1 1023-1034·1077-1080). 불일치는
   RFPULSE_VERIFY_PULSE_CONFIG: true 면 RF OFF 하고 실패(RFP_CONFIG_MISMATCH), false 면 경고만.
 RF OFF(안전): 1 → CSR 1 이면 14 Host 뒤 다시 1(v1 595-606) → 162 로 출력 꺼짐 확인, 안 되면 한 번 더, 끝내 못 하면 RFP_OFF_UNCONFIRMED.
+  요청 마감 RFPULSE_OFF_DEADLINE_SEC. 켠 적 있으면(maybe_on) DC 처럼 다시 끈다(W-28 I): 첫 간격 RFPULSE_OFF_RETRY_SEC,
+  실패마다 2배·최대 COMM_OUTAGE_LOG_SEC, 꺼짐이 확인되거나 새로 켤 때(start)까지. 상태가 바뀔 때만 사건
+  (off_unconfirmed → off_confirmed 또는 off_retry_stop). maybe_on = RF ON 을 보낸 뒤 True, 확인된 OFF 에서만 False.
 연결: 128·130·198 로 기종·용량·SW 버전 기록. 쓰기 허용(prod·sim)이면 명령 33 = RFPULSE_REFP_AUTO_OFF_SEC 를 쓰고 152 로 되읽기
   (Host 모드가 아니면 출력이 꺼져 있을 때만 14 Host 로 바꾼 뒤 — 켜져 있으면 건너뛰고 이벤트).
 bench: 162·165·166·155·128·130·198·152 질의만(152 = 명령 33 현재 값), 상태를 바꾸는 명령(1~127)은 모두 거부.
@@ -96,6 +99,11 @@ class RfPulseDriver:
         self.freq_hz: Optional[int] = None
         self.duty_pct: Optional[int] = None
         self._last = -1e9
+        self.maybe_on = False                             # RF ON 을 보냈다(부분 전송 포함) — 확인된 OFF 에서만 False(W-28 H)
+        self.running = False                              # 켜는 중·켜진 출력의 주인이 있다(start ~ OFF 요청) — 재시도가 새로 켠 출력을 끄지 않게
+        self.off_retry_s: Optional[float] = None          # OFF 미확인 에피소드의 다음 재시도 간격(없으면 None)
+        self._off_unconfirmed_since: Optional[float] = None
+        self._off_retry_queued = False
         worker.on_connect = self._on_connect
 
     def _emit(self, kind: str, detail: str, reason: Optional[str] = None) -> None:
@@ -135,6 +143,8 @@ class RfPulseDriver:
         self._emit("identity", f"{self.model} · {cap} W · SW {sw}")
         try:                                              # 연결 때 출력·제어 모드(S51 남은 출력 판단 — 읽기만)
             self.out_at_connect = parse_status(self._x(session, Q_STATUS))["out_on"]
+            if self.out_at_connect:
+                self.maybe_on = True                      # 켜진 채 연결 — 꺼짐을 확인할 때까지 켜졌을 수 있는 것으로
             ctl = self._x(session, Q_CONTROL)
             self.control_at_connect = ctl[0] if ctl else None
         except Cancelled:
@@ -298,6 +308,10 @@ class RfPulseDriver:
         if target_w > self.cfg["RFPULSE_MAX_POWER"]:
             raise ValueError(f"목표 {target_w} W > RFPULSE_MAX_POWER")
         sp = int(round(target_w))
+        self.running = True                                      # 이제 이 출력의 주인이 있다 — 남은 OFF 재시도는 멈춘다
+        if self._off_unconfirmed_since is not None:
+            self._off_unconfirmed_since, self.off_retry_s = None, None
+            self._emit("off_retry_stop", "RF Pulse 를 다시 켜서 OFF 재시도 멈춤")
 
         def query_retry(cmd: int, n: int):
             for _ in range(2):                                   # v1 _enqueue_query(retries=1)
@@ -317,6 +331,7 @@ class RfPulseDriver:
             if duty is not None:
                 yield from self._exec_retry("듀티", SET_DUTY, aebus.le(int(duty), 2))
             yield from self._exec_retry("펄싱", SET_PULSING, b"\x01")
+            self.maybe_on = True                                 # 부분 전송도 켜졌을 수 있다 — 보내기 전에(DC 와 같게)
             yield from self._exec_retry("RF ON", RF_ON, b"", self.onoff_timeout_s)
             self.set_w = float(target_w)
             yield ("sleep", self.on_settle_s)
@@ -404,9 +419,11 @@ class RfPulseDriver:
         self._op("adjust", gen(), on_done)
 
     # ───────── RF OFF(안전) ─────────
-    def rf_off_confirmed(self, on_done: Optional[Callable[[Any], None]] = None) -> None:
+    def rf_off_confirmed(self, on_done: Optional[Callable[[Any], None]] = None, where: str = "OFF") -> None:
         """1 RF OFF(2.5 s) → CSR 0 → 162 로 출력 꺼짐 확인, 안 되면 한 번 더. CSR 1(Host 아님)이면 14 Host 뒤 다시 RF OFF
-        (v1 _try_csr_recovery, RFpulse.py:595-606)."""
+        (v1 _try_csr_recovery, RFpulse.py:595-606). 확인되지 않으면(무응답·마감 지남·끊김) 켠 적 있을 때 다시 시도(W-28 I)."""
+        self.running = False
+
         def fn(s):
             for attempt in (1, 2):
                 try:
@@ -418,15 +435,53 @@ class RfPulseDriver:
                     st = parse_status(self._x(s, Q_STATUS))
                     if csr == 0 and not st["out_on"]:
                         self.set_w = 0.0
-                        self._emit("off_confirmed", f"RF OFF 확인({attempt}회째)")
+                        self.maybe_on = False
+                        since, self._off_unconfirmed_since, self.off_retry_s = self._off_unconfirmed_since, None, None
+                        self._emit("off_confirmed", f"RF OFF 확인({attempt}회째, {where})"
+                                   + (f", 미확인 {self.clock.monotonic() - since:.0f} s 뒤" if since is not None else ""))
                         return True
                 except Cancelled:
                     raise
                 except (ReadTimeout, aebus.AeBusError):
                     pass
-            self._emit("off_unconfirmed", "RF OFF 를 확인할 수 없음. 장비 전면을 확인할 것", "RFP_OFF_UNCONFIRMED")
             raise RfpError("RF OFF 확인 실패")
-        self.worker.submit(Request("safety", fn, deadline=self.clock.monotonic() + 3.0, on_done=on_done,
-                                   name="rfp:RF OFF", purge=True,
+
+        def done(res: Result) -> None:
+            if res.status not in ("ok", "rejected", "cancelled"):
+                self._off_failed(where, res.reason or res.status)
+            if on_done:
+                on_done(res)
+        self.worker.submit(Request("safety", fn, deadline=self.clock.monotonic() + float(self.cfg["RFPULSE_OFF_DEADLINE_SEC"]),
+                                   on_done=done, name="rfp:RF OFF", purge=True,
                                    exec_timeout_s=4 * (self.onoff_timeout_s + self.gap_s) + 2 * (self.q_timeout_s + self.gap_s),
                                    confirms_link=False))
+
+    def _off_failed(self, where: str, why: str) -> None:
+        """RF OFF 를 확인하지 못함. 켠 적 없으면 정보 한 줄(DC 와 같게), 켠 적 있으면 첫 번째만 경고하고 다시 시도를 건다."""
+        if not self.maybe_on:
+            self._emit("off_unverified", f"RF Pulse OFF 미확인({why}): 이번 실행에서 출력을 켠 적 없음")
+            return
+        if self._off_unconfirmed_since is None:
+            self._off_unconfirmed_since = self.clock.monotonic()
+            self._emit("off_unconfirmed", f"RF Pulse OFF 를 확인할 수 없음({where}: {why}). 장비 앞면을 확인하고, "
+                                          "통신되면 자동으로 다시 시도함", "RFP_OFF_UNCONFIRMED")
+        self._schedule_off_retry()
+
+    def _schedule_off_retry(self) -> None:
+        """OFF 미확인 재시도 — 첫 간격 RFPULSE_OFF_RETRY_SEC, 실패마다 2배, 최대 COMM_OUTAGE_LOG_SEC(DC_OFF_RETRY_START_SEC 와 같은 방식)."""
+        if self._off_retry_queued:
+            return
+        cap = float(self.cfg["COMM_OUTAGE_LOG_SEC"])
+        start = float(self.cfg["RFPULSE_OFF_RETRY_SEC"])
+        self.off_retry_s = start if self.off_retry_s is None else min(cap, max(start, self.off_retry_s * 2.0))
+        self._off_retry_queued = True
+
+        def fire(res: Result) -> None:
+            self._off_retry_queued = False
+            if res.status == "cancelled":
+                return                                     # 다른 안전 OFF 가 큐를 비웠다 — 그 OFF 의 결과가 다시 건다
+            if self.running or not self.maybe_on:
+                return                                     # 다시 켰거나(새 공정이 주인) 이미 꺼짐 확인 — 하지 않는다
+            self.rf_off_confirmed(where="OFF 재시도")
+        self.worker.submit(Request("write", lambda s: None, name="rfp:OFF 재시도 대기", on_done=fire,
+                                   not_before=self.clock.monotonic() + self.off_retry_s, confirms_link=False))
