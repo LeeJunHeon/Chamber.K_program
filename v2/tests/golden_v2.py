@@ -415,15 +415,17 @@ INTENDED_DIFFS: tuple = (
     # ── W-27~W-29(2026-12) — 골든 시나리오가 다루지 않는 v1 과의 차이(근거 기록용, golden=False) ──
     IntendedDiff("INTERNAL_ERROR_ACTS", "W-27 A(독립 검토 1·3): 제어 처리 예외는 공정을 멈추고 히터를 끈다",
                  "v1 은 예외를 로그·챗으로 알리고 그대로 계속(main.py _excepthook) → v2 는 1초 처리·안전 평가의 제어 호출이 예외면 "
-                 "PROGRAM_INTERNAL_ERROR 로 공정 중단·히터 끔, 같은 곳이 INTERNAL_ERROR_ALL_STOP_COUNT 번 이어지고 출력이 켜져 있으면 ALL STOP",
+                 "PROGRAM_INTERNAL_ERROR 로 공정 중단·히터 끔, 같은 곳이 INTERNAL_ERROR_ALL_STOP_COUNT 번 이어지고 출력이 켜져 있으면 "
+                 "공정 출력 끄기(W-30 — 처음 W-27 은 ALL STOP)",
                  lambda n: False, golden=False),
-    IntendedDiff("TICK_STALL_ALL_STOP", "W-27 B: 1초 처리가 멈추면 ALL STOP",
-                 "v1 에는 1초 처리 감시가 없다 → v2 는 TICK_STALL_ALL_STOP_SEC 넘게 1초 처리가 돌지 않으면 감시 스레드가 ALL STOP(TICK_STALLED), "
-                 "1초 처리·정지 순서 스레드가 예외로 끝나도 ALL STOP(THREAD_DIED)",
+    IntendedDiff("TICK_STALL_ALL_STOP", "W-27 B: 1초 처리가 멈추면 끈다(W-30 부터 공정 출력 끄기)",
+                 "v1 에는 1초 처리 감시가 없다 → v2 는 TICK_STALL_ALL_STOP_SEC 넘게 1초 처리가 돌지 않거나(TICK_STALLED) 1초 처리·정지 순서 "
+                 "스레드가 예외로 끝나면(THREAD_DIED) 출력이 켜져 있을 때만 공정 출력 끄기, 켜진 출력이 없으면 error 사건만"
+                 "(W-30 — 처음 W-27 은 ALL STOP; 키 이름은 그대로)",
                  lambda n: False, golden=False),
     IntendedDiff("STOP_RESULT_REASON", "W-27 C: STOP 이 정지 순서를 시작하지 못하면 거부 사유로 알린다",
                  "v1 STOP 은 늘 받았다 → v2 는 정지 순서를 시작하지 못하면 STOP_NOT_STARTED, 정지 중 표시만 남고 순서가 돌지 않으면 "
-                 "STOP_SEQUENCE_STUCK(ALL STOP)",
+                 "STOP_SEQUENCE_STUCK(공정 출력 끄기 — W-30, 처음 W-27 은 ALL STOP)",
                  lambda n: False, golden=False),
     IntendedDiff("RECIPE_RECHECK_ON_CONFIG", "W-27 D(독립 검토 2): 설정이 바뀌면 적재한 레시피를 다시 검사",
                  "v1 은 적재 때 한 번만 검사 → v2 는 설정 적용 뒤 적재 레시피를 다시 검사해 맞지 않으면 시작을 RECIPE_RECHECK_FAILED 로 거부"
@@ -453,6 +455,18 @@ INTENDED_DIFFS: tuple = (
     IntendedDiff("SWALLOWED_ERRORS_REPORTED", "W-29 N(독립 검토 11): 삼키던 예외를 알린다",
                  "DC 측정 듣는 쪽·명령 처리 INTERNAL_ERROR·엔진 사건 전달의 예외를 버리지 않고 traceback 로그 + error 사건 internal_error"
                  "(같은 곳은 처음과 REPORT_EVERY 번마다). v1 은 Qt 슬롯 예외를 excepthook 으로 알림",
+                 lambda n: False, golden=False),
+    # ── W-30(2026-12-16) ──
+    IntendedDiff("AUTO_OUTPUT_OFF_NOT_ALL_STOP", "W-30 A·B(사용자 결정 2026-12-16): ALL STOP 은 사람이 누르는 비상 버튼 전용",
+                 "W-27 이 만든 자동 ALL STOP 7곳(같은 처리 연속 오류·1초 처리 멈춤·스레드 죽음·굳은 정지 표시·규칙 조치 실패·정지 순서 "
+                 "목록·실행 실패)은 OUTPUT_OFF_SEQUENCE 로 — 히터 레시피·히터 RUN·공정 중단·DC·RF Pulse·RF DAC·셔터·Ar·O2 밸브·MFC 유량·"
+                 "Ion Gauge Filament 만 끄고 Rotary·Turbo·RV·FV·MV·Vent·Door·Ionizer·부저는 그대로(error AUTO_OUTPUT_OFF). v1 에는 자동 "
+                 "정지 경로가 없다. 사람이 누르는 ALL STOP(ALL_STOP_SEQUENCE, 코일 15개)은 v1 비상 정지 그대로",
+                 lambda n: False, golden=False),
+    IntendedDiff("PLC_CHANGE_ATTRIBUTION", "W-30 D: PLC 코일·센서의 명령 없는 변화를 알린다",
+                 "v1 은 비트가 바뀌면 'name ON→OFF' 로그만(main.py plc_bit_changed, 누가 바꿨는지 없음) → v2 는 폴링마다 출력 코일·센서를 "
+                 "비교해 PLC_CMD_ATTRIB_SEC 안의 프로그램 쓰기면 info PLC_COMMANDED_CHANGE(누가), 아니면 PLC_CHANGE_GROUP_SEC 동안 모아 "
+                 "warn PLC_UNCOMMANDED_CHANGE(센서 → 코일, 구글챗 아님). 연결·재연결 첫 폴링은 기준만",
                  lambda n: False, golden=False),
 )
 

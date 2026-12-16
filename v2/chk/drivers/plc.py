@@ -11,12 +11,16 @@
 워치독 하트비트: tick 마다 D00014 를 1 증가해 쓴다. 링크가 끊겼거나 bench 면 쓰지 않는다(PLC 래더가 10 s 뒤 히터를 끄게).
 재기동 감지: 폴링마다 마커 D(PLC_SESSION_MARK_REG)를 비교, 2회 연속 다르면 이벤트 + 한계값·마커 다시 쓰기 + 블랙박스.
 블랙박스: 폴링(250 ms) 원시 값 BLACKBOX_SECONDS 링버퍼. 링크가 PLC_COMM_LOSS_ABORT_SEC 끊기거나 재기동이면 1회 파일로.
+명령 없는 변화(W-30 D): 폴링마다 출력 코일·센서를 직전 값과 비교한다. 프로그램이 그 코일에 같은 값을 쓴 지
+  PLC_CMD_ATTRIB_SEC 안이면 명령에 의한 변화(info, 누가 썼는지), 아니면 명령 없이 바뀐 것 — PLC_CHANGE_GROUP_SEC 동안
+  모아 warn 하나로(센서 변화를 앞에). 연결·재연결 뒤 첫 폴링은 기준만 잡는다.
 안전 판정은 하지 않는다 — 값·이벤트만 낸다(SafetyEngine 이 판정).
 """
 from __future__ import annotations
 
 import collections
 import random
+import threading
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional
 
@@ -50,6 +54,58 @@ HEATER_LIMITS = (
     ("HEATER_SLOW_RATE_C_PER_MIN", "heater_slow_rate", _RATE),
 )
 
+# ── 명령 없는 변화 감지(W-30 D) ──
+# 프로그램이 쓰는 출력 코일(버튼 14개 + 히터 RUN + RF DAC enable) — 이름은 devices.PLC_ADDRS. buzz_stop 은 아래 제외 목록.
+CHG_COILS = ("rotary", "rv", "fv", "mv", "vent", "turbo", "door_up", "door_down", "ar_valve", "o2_valve", "ms", "s1", "s2",
+             "ion_remote_on", "heater_run", "rf_dac_enable")
+# 센서(P 입력) — 프로그램이 쓰지 않으니 늘 '명령 없음'. 혼자 바뀌면 info(PLC_INPUT_CHANGE), 명령 없는 코일 변화와 함께면
+# 그 warn 의 앞에(원인 쪽)
+CHG_SENSORS = ("water", "air", "atm", "g1", "g2", "ion_run", "ion_lamp", "ion_ot")
+# 래더 판정 비트(M) — 센서를 보고 래더가 계산하는 인터락. 원인이 아니라 결과라 warn 에서는 코일과 함께 '→' 뒤에
+CHG_LADDER = ("mv_interlock", "heater_itl")
+# 혼자 꺼져도 warn 인 설비 입력 — 냉각수·압축공기가 끊기면 래더가 펌프·히터를 끄거나 밸브가 움직이지 않는다
+CHG_WARN_ON_LOSS = ("water", "air")
+# 코일 명령 뒤 따라 바뀌는 센서 — 그 코일 명령이 PLC_CMD_ATTRIB_SEC 안에 있었으면 명령 변화 쪽에 붙인다
+CHG_FOLLOWS = {"mv_interlock": "mv", "ion_run": "ion_remote_on", "ion_lamp": "ion_remote_on"}
+# 비교하지 않는 비트와 근거(소음 — 명령 없이 바뀌는 것이 정상)
+CHG_EXCLUDE = {
+    "buzz_stop": "누를 때 켜기만 쓰고(v1 과 같게) 래더가 언제 되돌리는지는 래더에 달림 — 꺼짐이 늘 명령 없는 변화로 보임",
+    "heater_rst": "쓰기 전용 펄스 — 래더가 다음 스캔에 스스로 0 으로 되돌린다",
+    "heater_pv_sel": "RUN=0 이면 래더가 스스로 0 으로 되돌린다(2단 제어 해제)",
+    "heater_pv_sel_eff": "래더가 pv_sel·RUN·TC2 상태로 계산하는 되읽기 비트",
+    "heater_pid_run": "래더 PID 가 RUN·인터락에 따라 바꾸는 상태 비트",
+    "heater_fault": "S16 이 판정하고 원인(과열·TC·워치독)을 따로 알린다",
+    "heater_ot": "S16 이 판정해 알린다", "heater_tc_err": "S16 이 판정해 알린다", "heater_wd_err": "S16 이 판정해 알린다",
+}
+CHG_LABEL = {"heater_run": "히터 RUN", "rf_dac_enable": "RF DAC 출력 허용", "water": "Water", "air": "Air", "atm": "ATM",
+             "g1": "G1", "g2": "G2", "mv_interlock": "MV 인터락", "heater_itl": "히터 인터락", "ion_run": "Ionizer 구동",
+             "ion_lamp": "Ionizer 점등", "ion_ot": "Ionizer 수명 초과"}
+# 쓰기를 부른 쪽(by) → 기록 글
+BY_LABEL = {"web": "웹", "hmi": "노트북", "process": "공정", "safety": "안전 순서", "heater": "히터 엔진",
+            "all_stop": "ALL STOP", "shutdown": "프로그램 종료", "pending": "보류된 히터 끄기", "app": "프로그램"}
+
+
+def chg_label(name: str) -> str:
+    if name in CHG_LABEL:
+        return CHG_LABEL[name]
+    from v2.chk.commands import PLC_BUTTONS
+    return next((b.label for b in PLC_BUTTONS if b.addr == name), name)
+
+
+def chg_text(items: List[Dict[str, Any]]) -> str:
+    """[{name, on}, …] → 'Turbo·Rotary·MV 꺼짐, Vent 켜짐' (나온 순서대로, 같은 방향끼리 묶음)."""
+    order: List[bool] = []
+    by_on: Dict[bool, List[str]] = {}
+    for it in items:
+        on = bool(it["on"])
+        if on not in by_on:
+            order.append(on)
+            by_on[on] = []
+        lb = chg_label(it["name"])
+        if lb not in by_on[on]:
+            by_on[on].append(lb)
+    return ", ".join("·".join(by_on[on]) + (" 켜짐" if on else " 꺼짐") for on in order)
+
 
 @dataclass(frozen=True)
 class PlcEvent:
@@ -58,6 +114,7 @@ class PlcEvent:
     detail: str
     reason: Optional[str] = None          # 사유 코드(commands)
     data: Dict[str, Any] = field(default_factory=dict)
+    level: Optional[str] = None           # 없으면 reason 이 있을 때 warn, 없으면 info(W-30 D — 사유 코드가 있는 info 기록용)
 
 
 @dataclass
@@ -120,11 +177,32 @@ class PlcDriver:
         self._outage_dumped = False
         worker.on_connect = self._on_connect
         self._prev_link = False
+        # 명령 없는 변화(W-30 D)
+        self._wrote: Dict[int, tuple] = {}         # 코일 주소 → (monotonic, 쓴 값, by) — 쓰기를 실행한 순간
+        self._chg_prev: Optional[Dict[str, bool]] = None
+        self._chg_base = True                      # 연결 뒤 첫 폴링은 기준만
+        self._chg_grp: Optional[Dict[str, Any]] = None
+        self._chg_lock = threading.Lock()
 
     # ───────── 공통 ─────────
     def _emit(self, kind: str, detail: str = "", reason: Optional[str] = None, **data) -> None:
         if self.on_event:
             self.on_event(PlcEvent(kind, detail, reason, data))
+
+    def _emit_lv(self, level: str, kind: str, detail: str, reason: str, **data) -> None:
+        if self.on_event:
+            self.on_event(PlcEvent(kind, detail, reason, data, level))
+
+    def _wc(self, c: ModbusClient, addr: int, on: bool, by: str) -> None:
+        """코일 하나 쓰기 + 누가 썼는지 기록(W-30 D — 쓰기 직전에 남겨 실패해도 '명령이 있었음'으로 본다)."""
+        self._wrote[addr] = (self.clock.monotonic(), bool(on), by or "app")
+        c.write_coil(addr, on)
+
+    def _wcs(self, c: ModbusClient, lo: int, values: List[bool], by: str) -> None:
+        now = self.clock.monotonic()
+        for i, v in enumerate(values):
+            self._wrote[lo + i] = (now, bool(v), by or "app")
+        c.write_coils(lo, values)
 
     def _client(self, session) -> ModbusClient:
         return ModbusClient(session, self.slave, self.cfg["PLC_TXN_TIMEOUT_MS"] / 1000.0,
@@ -209,9 +287,80 @@ class PlcDriver:
         else:
             self._emit("rf_uncommanded_end", "명령 없는 RF 출력 끝", "RF_UNCOMMANDED_END", fwd_w=row.get("rf.fwd_w"))
 
+    # ───────── 명령 없는 변화(W-30 D) ─────────
+    def _track_changes(self, poll: PlcPoll) -> None:
+        """폴링 하나 — 직전 폴링과 다른 코일·센서를 명령 변화(바로 info)와 명령 없는 변화(묶음)로 나눈다(worker 스레드)."""
+        names = CHG_COILS + CHG_SENSORS + CHG_LADDER
+        cur = {n: bool(poll.coils[_ADDR[n].addr]) for n in names}
+        prev, self._chg_prev = self._chg_prev, cur
+        now = self.clock.monotonic()
+        if self._chg_base or prev is None:
+            self._chg_base = False
+            self._chg_flush(now)
+            return
+        attrib = float(self.cfg.get("PLC_CMD_ATTRIB_SEC", 3.0))
+        cmd: List[Dict[str, Any]] = []
+        unc: List[Dict[str, Any]] = []
+        for n in names:
+            if cur[n] == prev[n]:
+                continue
+            kind = "coil" if n in CHG_COILS else "sensor" if n in CHG_SENSORS else "ladder"
+            item = {"name": n, "label": chg_label(n), "on": cur[n], "kind": kind}
+            w = self._wrote.get(_ADDR[n].addr) if n in CHG_COILS else None
+            lead = self._wrote.get(_ADDR[CHG_FOLLOWS[n]].addr) if n in CHG_FOLLOWS else None
+            if w is not None and now - w[0] <= attrib and w[1] == cur[n]:
+                cmd.append(dict(item, by=w[2]))
+            elif lead is not None and now - lead[0] <= attrib:
+                cmd.append(dict(item, by=lead[2]))
+            else:
+                unc.append(item)
+        if cmd:
+            parts, bys = [], []
+            for it in cmd:
+                if it["by"] not in bys:
+                    bys.append(it["by"])
+            for b in bys:
+                parts.append(f"{chg_text([i for i in cmd if i['by'] == b])} ({BY_LABEL.get(b, b)})")
+            self._emit_lv("info", "commanded_change", ", ".join(parts), "PLC_COMMANDED_CHANGE", changes=cmd)
+        with self._chg_lock:
+            if unc:
+                if self._chg_grp is None:
+                    self._chg_grp = {"t0": now, "items": []}
+                self._chg_grp["items"].extend(unc)
+        self._chg_flush(now)
+
+    def _chg_flush(self, now: float) -> None:
+        """모아 둔 명령 없는 변화 — 첫 변화부터 PLC_CHANGE_GROUP_SEC 가 지나면 사건 하나로. 코일이 하나라도 있거나 설비 입력
+        (Water·Air)이 꺼졌으면 warn PLC_UNCOMMANDED_CHANGE('센서 → 코일·인터락'), 아니면 info PLC_INPUT_CHANGE."""
+        win = float(self.cfg.get("PLC_CHANGE_GROUP_SEC", 2.0))
+        with self._chg_lock:
+            g = self._chg_grp
+            if g is None or now - g["t0"] < win:
+                return
+            self._chg_grp = None
+        items = g["items"]
+        sens = [i for i in items if i["kind"] == "sensor"]
+        coils = [i for i in items if i["kind"] == "coil"]
+        lad = [i for i in items if i["kind"] == "ladder"]
+        loss = any(i["name"] in CHG_WARN_ON_LOSS and not i["on"] for i in sens)
+        head = f"{chg_text(sens)} → " if sens and (coils or lad) else chg_text(sens)
+        text = head + chg_text(coils + lad)
+        if coils:
+            self._emit_lv("warn", "uncommanded_change", f"{text} (프로그램 명령 아님)", "PLC_UNCOMMANDED_CHANGE",
+                          changes=sens + coils + lad, window_s=win)
+        elif loss:
+            self._emit_lv("warn", "uncommanded_change", f"{text} (설비 입력 확인)", "PLC_UNCOMMANDED_CHANGE",
+                          changes=sens + lad, window_s=win)
+        else:
+            self._emit_lv("info", "input_change", text, "PLC_INPUT_CHANGE", changes=sens + lad, window_s=win)
+
     def _after_poll(self, poll: PlcPoll) -> None:
         self.last = poll
         self.blackbox.append(poll)
+        try:
+            self._track_changes(poll)
+        except Exception as e:                     # 기록용 — 폴링·안전 판정을 막지 않는다
+            self._emit("change_track_error", f"PLC 변화 비교 예외 {type(e).__name__}: {e}")
         mark = self.cfg["PLC_SESSION_MARK_REG"]
         if self._marker is not None and mark:
             if poll.regs[mark] == self._marker:
@@ -236,7 +385,7 @@ class PlcDriver:
         if self._pending_heater_off and self.writes_allowed and not self._pending_inflight:
             self._pending_inflight = True            # 통신이 되면 보류된 RUN=0 을 다시(v1 PLC.py:391-394·1018-1021)
             self._emit("heater_off_retry", "보류된 히터 OFF 다시 쓰기")
-            self.heater_run(False, on_done=lambda r: setattr(self, "_pending_inflight", False))
+            self.heater_run(False, on_done=lambda r: setattr(self, "_pending_inflight", False), by="pending")
         for f in self.fast_listeners:
             f(poll)
 
@@ -255,6 +404,7 @@ class PlcDriver:
         c = self._client(session)
         c.read_regs(self.cfg["PLC_SESSION_MARK_REG"] or 10, 1)       # 프로브 — 응답이 있어야 링크 업
         self._first_poll = True
+        self._chg_base = True                      # 끊긴 동안의 변화는 누가 바꿨는지 알 수 없다 — 첫 폴링은 기준만(W-30 D)
         self._marker, self._marker_mismatch = None, 0
         if self.writes_allowed:
             self._init_writes(session)
@@ -262,7 +412,7 @@ class PlcDriver:
     def _init_writes(self, session) -> None:
         c = self._client(session)
         if self._pending_heater_off:
-            c.write_coil(_ADDR["heater_run"].addr, False)
+            self._wc(c, _ADDR["heater_run"].addr, False, "pending")
             self._pending_heater_off = False
             self._emit("heater_off_applied", "링크가 복구되어 미룬 히터 OFF 를 적용함")
         self.push_heater_limits(c)
@@ -302,6 +452,7 @@ class PlcDriver:
         if up != self._prev_link:
             self._emit("link_up" if up else "link_down", "")
             self._prev_link = up
+        self._chg_flush(now)                        # 링크가 끊겨 폴링이 없어도 모아 둔 변화는 묶음 시간 뒤 낸다
         if up:
             self._outage_since, self._outage_dumped = None, False
             if self.writes_allowed:
@@ -362,17 +513,18 @@ class PlcDriver:
                                    on_done=on_done,
                                    name=f"plc:{name}", purge=purge))
 
-    def set_button(self, name: str, on: bool, on_done=None) -> None:
+    def set_button(self, name: str, on: bool, on_done=None, by: str = "app") -> None:
+        """by = 쓰기를 부른 쪽(BY_LABEL 키 — 명령 변화 기록에 남는다, W-30 D)."""
         a = _ADDR[name]
         if a.kind != "coil" or "W" not in a.access:
             raise ValueError(f"{name}: 쓸 수 없는 주소")
-        self.submit_write(f"{name}={int(on)}", lambda s: self._client(s).write_coil(a.addr, on), on_done=on_done)
+        self.submit_write(f"{name}={int(on)}", lambda s: self._wc(self._client(s), a.addr, on, by), on_done=on_done)
 
     def heater_set_sv(self, temp_c: float, on_done=None) -> None:
         raw = max(0, min(32767, _X10(temp_c)))
         self.submit_write(f"SV={temp_c}", lambda s: self._client(s).write_reg(_ADDR["heater_sv"].addr, raw), on_done=on_done)
 
-    def heater_run(self, on: bool, on_done=None) -> None:
+    def heater_run(self, on: bool, on_done=None, by: str = "app") -> None:
         """RUN 쓰기. OFF 는 링크가 없거나 쓰기가 실패하면 보류했다가 다음 통신 성공 때 다시 쓰고, 성공하면 보류 해제
         (v1 set_heater_run, device/PLC.py:1275-1295). ON 은 보관하지 않는다."""
         if not on and not self.link_up:
@@ -391,7 +543,7 @@ class PlcDriver:
                     self._emit("heater_off_pending", f"히터 OFF 쓰기 실패({res.reason or res.status})로 미룸(통신이 되면 다시)")
             if on_done:
                 on_done(res)
-        self.submit_write(f"RUN={int(on)}", lambda s: self._client(s).write_coil(_ADDR["heater_run"].addr, on),
+        self.submit_write(f"RUN={int(on)}", lambda s: self._wc(self._client(s), _ADDR["heater_run"].addr, on, by),
                           kind=kind, on_done=done)
 
     def heater_reset(self, on_done=None) -> None:
@@ -404,9 +556,9 @@ class PlcDriver:
         self.submit_write(f"{name}={raw}", lambda s: self._client(s).write_reg(_ADDR[name].addr, int(raw)),
                           kind="safety" if urgent else "write", on_done=on_done)
 
-    def heater_set_pv_sel(self, on: bool, on_done=None, urgent: bool = False) -> None:
+    def heater_set_pv_sel(self, on: bool, on_done=None, urgent: bool = False, by: str = "heater") -> None:
         self.submit_write(f"PV_SEL={int(on)}",
-                          lambda s: self._client(s).write_coil(_ADDR["heater_pv_sel"].addr, on),
+                          lambda s: self._wc(self._client(s), _ADDR["heater_pv_sel"].addr, on, by),
                           kind="safety" if urgent else "write", on_done=on_done)
 
     def _rf_kill(self) -> None:
@@ -419,7 +571,7 @@ class PlcDriver:
         self._emit("rf_write_dropped", f"RF 를 끈 뒤 늦게 실행된 쓰기를 버림({what})")
         return True
 
-    def rf_set_power(self, watts: float, on_done=None) -> None:
+    def rf_set_power(self, watts: float, on_done=None, by: str = "process") -> None:
         dac = rf_power_to_dac(watts, self.cfg)
         gen = self._rf_gen
 
@@ -428,23 +580,23 @@ class PlcDriver:
                 return
             c = self._client(s)
             if dac > 0 and not self._rf_enabled:
-                c.write_coil(_ADDR["rf_dac_enable"].addr, True)
+                self._wc(c, _ADDR["rf_dac_enable"].addr, True, by)
                 self._rf_enabled = True
             c.write_reg(_ADDR["rf_dac"].addr, dac)
             self._rf_set_w = float(watts)
         self.submit_write(f"RF={watts}W(DAC {dac})", fn, on_done=on_done)
 
-    def rf_off(self, on_done=None) -> None:
+    def rf_off(self, on_done=None, by: str = "app") -> None:
         self._rf_kill()
 
         def fn(s):
             c = self._client(s)
             c.write_reg(_ADDR["rf_dac"].addr, 0)
-            c.write_coil(_ADDR["rf_dac_enable"].addr, False)
+            self._wc(c, _ADDR["rf_dac_enable"].addr, False, by)
             self._rf_enabled, self._rf_set_w = False, 0.0
         self.submit_write("RF OFF", fn, kind="safety", on_done=on_done)
 
-    def rf_write_dac(self, counts: int, on_done=None) -> None:
+    def rf_write_dac(self, counts: int, on_done=None, by: str = "process") -> None:
         """RF 제어 루프의 DAC 쓰기(write 우선순위) — 0 보다 크면 enable 을 먼저 켠다(v1 send_rfpower_command)."""
         counts = max(0, min(D.RF_DAC_FULL_SCALE, int(counts)))
         gen = self._rf_gen
@@ -454,7 +606,7 @@ class PlcDriver:
                 return
             c = self._client(s)
             if counts > 0 and not self._rf_enabled:
-                c.write_coil(_ADDR["rf_dac_enable"].addr, True)
+                self._wc(c, _ADDR["rf_dac_enable"].addr, True, by)
                 self._rf_enabled = True
             c.write_reg(_ADDR["rf_dac"].addr, counts)
         self.submit_write(f"RF DAC={counts}", fn, on_done=on_done)
@@ -469,7 +621,7 @@ class PlcDriver:
             self._client(s).write_reg(_ADDR["rf_dac"].addr, counts)
         self.submit_write(f"RF DAC={counts}", fn, kind="safety", on_done=on_done)
 
-    def coils_off(self, names, on_done=None) -> None:
+    def coils_off(self, names, on_done=None, by: str = "safety") -> None:
         """여러 버튼 코일을 OFF — safety 우선순위 한 요청(셔터·차단밸브 닫기 등 정지 순서용)."""
         addrs = [_ADDR[n].addr for n in names]
         for n in names:
@@ -479,10 +631,10 @@ class PlcDriver:
         def fn(s):
             c = self._client(s)
             for a in addrs:
-                c.write_coil(a, False)
+                self._wc(c, a, False, by)
         self.submit_write("OFF " + ",".join(names), fn, kind="safety", on_done=on_done)
 
-    def outputs_off(self, on_done=None) -> None:
+    def outputs_off(self, on_done=None, by: str = "all_stop") -> None:
         """ALL STOP 의 PLC_OUTPUTS_OFF — v1 비상 정지(device/PLC.py:1390-1447)와 같게: 버튼 코일 15개(v1 PLC_COIL_MAP,
         펌프·밸브 포함) 전부 OFF → 히터 RUN=0(HEATER_ENABLED) → D00040=0(v2 추가) → M00200(DAC enable)=0.
         매핑된 코일의 연속 구간만 FC15, 하나면 FC5(매핑 안 된 래더 비트는 건드리지 않는다). v1 처럼 한 쓰기가 실패해도
@@ -513,14 +665,14 @@ class PlcDriver:
                     return False
             for lo, hi in runs:
                 if lo == hi:
-                    w(f"코일 {lo}", c.write_coil, lo, False)
+                    w(f"코일 {lo}", self._wc, c, lo, False, by)
                 else:
-                    w(f"코일 {lo}..{hi}", c.write_coils, lo, [False] * (hi - lo + 1))
+                    w(f"코일 {lo}..{hi}", self._wcs, c, lo, [False] * (hi - lo + 1), by)
             if self.cfg["HEATER_ENABLED"]:
-                if w("히터 RUN=0", c.write_coil, _ADDR["heater_run"].addr, False):
+                if w("히터 RUN=0", self._wc, c, _ADDR["heater_run"].addr, False, by):
                     run_off["ok"], self._pending_heater_off = True, False
             w("D00040=0", c.write_reg, _ADDR["rf_dac"].addr, 0)
-            if w("M00200=0", c.write_coil, _ADDR["rf_dac_enable"].addr, False):
+            if w("M00200=0", self._wc, c, _ADDR["rf_dac_enable"].addr, False, by):
                 self._rf_enabled = False
             self._rf_set_w = 0.0
             if errs:

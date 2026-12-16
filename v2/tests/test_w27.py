@@ -10,6 +10,10 @@ E STOP 응답 — 정지 순서를 시작하지 못하면 성공으로 답하지
 F 레시피 재검사 — 적재 뒤 설정이 바뀌어 행이 맞지 않으면 시작을 거부한다(시작했다가 tick 이 죽던 경로).
 
 수정 전(805b98d)에는 A·B·D·E·F 시험이 모두 실패했다(예외가 루프를 끝냄·ALL STOP 없음·성공 응답·RF Pulse ValueError).
+
+W-30(2026-12-16 사용자 결정): ALL STOP(펌프·밸브까지 코일 15개)은 사람이 누르는 비상 버튼 전용. 위 A·B·C·D·E 에서 프로그램이
+스스로 부르던 ALL STOP 은 '공정 출력 끄기'(OUTPUT_OFF_SEQUENCE — 파워·가스·셔터·히터·Filament 만)로 바뀌었다. 그래서 이 파일의
+'ALL STOP 한 번'·'MV 꺼짐' 기대를 '공정 출력 끄기 한 번'·'ALL STOP 없음'·'MV 그대로'로 고쳤다(각 시험의 주석).
 """
 import logging
 import sys
@@ -54,6 +58,11 @@ def _sys_events(r, code=None):
 
 def _all_stops(r):
     return [e for e in r.rig.safety.engine.events if e.kind == "seq_start" and e.rule == "all_stop"]
+
+
+def _output_offs(r):
+    """공정 출력 끄기(W-30 A) 시작 — 프로그램이 스스로 끌 때(예전 ALL STOP 자리)."""
+    return [e for e in r.rig.safety.engine.events if e.kind == "seq_start" and e.rule == "output_off"]
 
 
 def _ends(r):
@@ -132,14 +141,16 @@ def test_a_heater_recipe_stopped_when_heater_tick_fails(tmp_path):
     assert _sys_events(r, "INTERNAL_ERROR")[0].data["where"] == "heater.on_tick"
 
 
-def test_a_repeated_failures_all_stop_once(tmp_path):
+def test_a_repeated_failures_output_off_once(tmp_path):
     r = R(tmp_path, FAST)
     _inject(r.rig.plc, "on_tick", pred=lambda: _main(r) or r.rig.process.state == "STOPPING", times=None)
     r.on(3, r.cmd("PROCESS_START", {"row": MAIN_ROW}))
     r.run(120)
     n = P.by_key()["INTERNAL_ERROR_ALL_STOP_COUNT"]
     assert (n.default, n.min, n.max) == (3, 1, 20)
-    assert len(_all_stops(r)) == 1                                    # 연속 실패 동안 한 번
+    # W-30: 예전 기대 'ALL STOP 한 번' → 공정 출력 끄기 한 번, ALL STOP 없음, 펌프·MV 그대로(사람이 누르는 ALL STOP 전용)
+    assert len(_output_offs(r)) == 1                                  # 연속 실패 동안 한 번
+    assert _all_stops(r) == [] and r.plc.coils[A["mv"]] is True
     assert _sys_events(r, "INTERNAL_ERROR_REPEATED")
     _assert_power_gas_off(r)
 
@@ -148,13 +159,13 @@ def test_a_repeated_failures_without_outputs_no_all_stop(tmp_path):
     r = R(tmp_path, FAST)
     _inject(r.rig.plc, "on_tick", pred=lambda: r.rig.loop.rows >= 10, times=None)
     r.run(25)
-    assert _all_stops(r) == []                                        # 켜진 출력이 없으면 펌프까지 끄는 ALL STOP 은 하지 않는다
+    assert _all_stops(r) == [] and _output_offs(r) == []              # 켜진 출력이 없으면 끄지 않는다(W-30 — 공정 출력 끄기도)
     assert r.plc.coils[A["mv"]] is True
     assert len(_sys_events(r, "INTERNAL_ERROR")) <= 3                 # 같은 곳 반복은 횟수 제한
 
 
 # ───────────── B ─────────────
-def test_b_watchdog_all_stops_when_tick_stalls(tmp_path):
+def test_b_watchdog_output_off_when_tick_stalls(tmp_path):
     r = R(tmp_path, FAST)
     box = {}
 
@@ -170,14 +181,15 @@ def test_b_watchdog_all_stops_when_tick_stalls(tmp_path):
     assert len(stalls) == 1
     k = P.by_key()["TICK_STALL_ALL_STOP_SEC"]
     assert (k.default, k.min, k.max) == (5.0, 2.0, 30.0)
-    t_all = [e.t for e in r.rig.safety.engine.events if e.kind == "seq_start" and e.rule == "all_stop"][0]
-    lag = (t_all - r.c.wall() + r.c.monotonic()) - box["t"]
-    assert 4.0 <= lag <= 7.0, lag                                     # 멈춘 뒤 약 5 s 에 ALL STOP
+    t_off = _output_offs(r)[0].t
+    lag = (t_off - r.c.wall() + r.c.monotonic()) - box["t"]
+    assert 4.0 <= lag <= 7.0, lag                                     # 멈춘 뒤 약 5 s 에 공정 출력 끄기
     _assert_power_gas_off(r)
-    assert r.plc.coils[A["mv"]] is False                              # ALL STOP 은 펌프·밸브까지(정해진 동작)
+    # W-30: 예전 기대 'MV 꺼짐(ALL STOP 은 펌프·밸브까지)' → 프로그램이 스스로 끌 때는 공정 출력만, 펌프·MV 그대로
+    assert _all_stops(r) == [] and r.plc.coils[A["mv"]] is True
 
 
-def test_b_watchdog_all_stops_when_tick_thread_dies(tmp_path):
+def test_b_watchdog_output_off_when_tick_thread_dies(tmp_path):
     r = R(tmp_path, FAST)
     rig = r.rig
     assert rig.start()
@@ -200,7 +212,8 @@ def test_b_watchdog_all_stops_when_tick_thread_dies(tmp_path):
         assert not th.is_alive()
         stalls = _sys_events(r, "TICK_STALLED")
         assert stalls and "죽음" in stalls[0].detail
-        assert _all_stops(r)
+        assert _output_offs(r) and _all_stops(r) == []                # W-30: 예전 ALL STOP → 공정 출력 끄기
+        assert r.plc.coils[A["mv"]] is True
         assert r.rig.sims["dc"].out is False and not any(r.rig.sims["mfc"].on)
     finally:
         rig.stop()
@@ -222,8 +235,10 @@ def _run_thread(name):
     th.join()
 
 
-@pytest.mark.parametrize("name,all_stop", [("tick", True), ("safety-stop", True), ("log-consumer", False)])
-def test_c_excepthook(tmp_path, hooks, caplog, name, all_stop):
+# W-30: 예전 기대 'tick·safety-* 가 죽으면 ALL STOP' → 공정 출력이 켜져 있을 때만 공정 출력 끄기. 이 시험은 공정 없는 대기라
+# 셋 다 끄지 않고 사건만(켜진 출력이 있을 때는 test_w30 의 test_b3·test_idle_* 가 본다). ctrl = 끄기 대상 스레드인지
+@pytest.mark.parametrize("name,ctrl", [("tick", True), ("safety-stop", True), ("log-consumer", False)])
+def test_c_excepthook(tmp_path, hooks, caplog, name, ctrl):
     from v2.chk import watchdog as W
     r = R(tmp_path, FAST)
     rig = r.rig
@@ -236,7 +251,8 @@ def test_c_excepthook(tmp_path, hooks, caplog, name, all_stop):
         assert any("Traceback" in rec.getMessage() or rec.exc_info for rec in caplog.records)
         evs = _sys_events(r, "THREAD_DIED")
         assert evs and evs[0].data["thread"] == name
-        assert bool(_all_stops(r)) is all_stop
+        assert _all_stops(r) == [] and _output_offs(r) == [] and evs[0].data["outputOff"] is False
+        assert ("켜진 출력이 없어 끄지 않음" in evs[0].detail) is ctrl
     finally:
         rig.stop()
 
@@ -282,7 +298,7 @@ def test_d_on_stop_exception_still_runs_stop_sequence(tmp_path):
     _assert_power_gas_off(r)
 
 
-def test_d_runner_exception_releases_stopping_and_all_stops(tmp_path):
+def test_d_runner_exception_releases_stopping_and_output_off(tmp_path):
     r = R(tmp_path, FAST)
     eng = r.rig.safety.engine
     _inject(eng.runner, "run", pred=lambda: True, times=1)
@@ -291,13 +307,14 @@ def test_d_runner_exception_releases_stopping_and_all_stops(tmp_path):
     r.run(120)
     assert eng.stopping is None                                       # 예전: 'stop' 이 풀리지 않아 이후 STOP·중단이 모두 '이미 정지 중'
     assert any(e.kind == "error" and e.rule == "stop" for e in eng.events)
-    assert _all_stops(r)                                              # 정지 순서 대신 ALL STOP
+    assert _output_offs(r) and _all_stops(r) == []                    # 정지 순서 대신 공정 출력 끄기(W-30 — 예전 ALL STOP)
     assert _ends(r) and r.rig.process.state in ("IDLE", "ABORTED")
     assert r.rig.sims["dc"].out is False and not any(r.rig.sims["mfc"].on)
 
 
 def test_d_one_rule_failure_does_not_drop_other_rules(tmp_path):
-    """같은 평가에서 두 규칙 — 한 규칙의 조치 계산이 예외여도 다른 규칙 조치는 실행된다. abort 규칙이 실패하면 ALL STOP."""
+    """같은 평가에서 두 규칙 — 한 규칙의 조치 계산이 예외여도 다른 규칙 조치는 실행된다. abort 규칙이 실패하면 공정 출력 끄기
+    (W-30 — 예전 ALL STOP)."""
     r = R(tmp_path, FAST)
     eng = r.rig.safety.engine
     s2 = next(x for x in eng.rules if x.id == "S2")
@@ -317,7 +334,7 @@ def test_d_one_rule_failure_does_not_drop_other_rules(tmp_path):
     assert box.get("s2")
     assert any(e.kind == "fired" and e.rule == "S16" for e in eng.events)   # S16 은 조치됨
     assert any(e.kind == "error" and e.rule == "S2" for e in eng.events)
-    assert _all_stops(r)                                              # 중단 규칙 실패 → ALL STOP
+    assert _output_offs(r) and _all_stops(r) == []                    # 중단 규칙 실패 → 공정 출력 끄기(W-30 — 예전 ALL STOP)
     assert r.rig.sims["dc"].out is False
 
 
@@ -338,7 +355,7 @@ def test_e_stop_not_started_is_not_success(tmp_path):
     assert got["r2"].ok and _ends(r) == [("aborted", "USER_STOP")]
 
 
-def test_e_stuck_stopping_is_cleared_by_all_stop(tmp_path):
+def test_e_stuck_stopping_is_cleared_by_output_off(tmp_path):
     r = R(tmp_path, FAST)
     got = {}
 
@@ -349,7 +366,7 @@ def test_e_stuck_stopping_is_cleared_by_all_stop(tmp_path):
     r.on(3, r.cmd("PROCESS_START", {"row": MAIN_ROW}))
     r.run(120)
     assert not got["r"].ok and got["r"].reason == "STOP_SEQUENCE_STUCK"
-    assert _all_stops(r) and _hub(r, "STOP_SEQUENCE_STUCK")
+    assert _output_offs(r) and _all_stops(r) == [] and _hub(r, "STOP_SEQUENCE_STUCK")   # W-30 — 예전 ALL STOP
     assert r.rig.safety.engine.stopping is None
     _assert_power_gas_off(r)
 

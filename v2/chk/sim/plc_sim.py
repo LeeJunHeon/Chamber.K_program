@@ -70,6 +70,7 @@ class PlcSim(SimDevice):
         self.tc2_fail = False
         self.ref_inject_w = 0.0
         self.rf_off_lag_s = 0.0                         # 시험용(W-25 A1): 출력이 내려갈 때 Forward 가 이 시간 그대로 있다가 내려감
+        self.water_trips: tuple = ()                    # 시험용(W-30 D): Water 가 꺼지면 래더가 이 코일들을 스스로 끄는 흉내(예: turbo·rotary·mv)
         self._rf_hold_until: Optional[float] = None
         self.chamber = chamber or Chamber(start)
         self.forced_regs: Dict[int, int] = {}          # 래더가 강제하는 값 흉내(되읽기 불일치 시험)
@@ -138,6 +139,9 @@ class PlcSim(SimDevice):
         if c[A["heater_fault"]]:
             c[A["heater_run"]] = False
         c[A["heater_itl"]] = self.sensors["water"]
+        if not self.sensors["water"]:
+            for k in self.water_trips:                  # 냉각수 끊김 → 래더가 펌프 등을 끔(시험 흉내, 실제 래더 동작은 장비 확인)
+                c[A[k]] = False
         run = c[A["heater_run"]] and c[A["heater_itl"]] and not c[A["heater_fault"]]
         if not c[A["heater_run"]]:
             c[A["heater_pv_sel"]] = False                 # ¬RUN 이면 래더가 리셋

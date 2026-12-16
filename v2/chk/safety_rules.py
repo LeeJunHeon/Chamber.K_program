@@ -369,12 +369,38 @@ ALL_STOP_SEQUENCE: tuple = (
     SeqStep(9, Act("AWAIT", {"no": 4}), "", True, "", "DC OFF 결과"),
 )
 
+# 공정 출력 끄기(W-30) — 프로그램이 스스로 끌 때(연속 오류·1초 처리 멈춤·스레드 죽음·굳은 정지 표시·규칙 조치 실패·정지 순서
+# 목록·실행 실패). 사용자 결정 2026-12-16: 버튼 코일을 전부 끄는 ALL STOP 은 사람이 누르는 비상 버튼 전용이고, 프로그램은
+# 공정과 관련된 출력(파워·가스·셔터·히터·Filament)만 끈다. Rotary·Turbo·RV·FV·MV·Vent·Door·Ionizer·부저는 건드리지 않는다
+# (대기 중 진공을 잡아 둔 상태에서 노트북이 멈칫해도 펌프·MV 는 그대로). ALL STOP 처럼 안전 엔진의 정지 표시와 무관하게 돌고,
+# 단계마다 독립(모두 필수 — 장비 하나가 무응답이어도 한도 뒤 다음 단계로). RF 는 램프다운 없이 바로 0.
+OUTPUT_OFF_SEQUENCE: tuple = (
+    SeqStep(1, Act("HEATER_RECIPE_ABORT", {"reason": "AUTO_OUTPUT_OFF"}), "", True, "히터 레시피 실행 중", "히터 레시피 중단"),
+    SeqStep(2, Act("PROCESS_ABORT", {"reason": "AUTO_OUTPUT_OFF"}), "", True, "공정 진행 중",
+            "출력을 끄기 전에 공정을 중단 상태(STOPPING)로 표시한다"),
+    SeqStep(3, Act("HEATER_FORCE_OFF"), "", True, "", "히터 RUN=0(링크가 없으면 보류했다가 통신이 되면 쓴다)"),
+    SeqStep(4, Act("DC_SAFE_OFF"), "", True, "", "DC 끄기(확인형)를 보내고 다음 단계로 간다", nowait=True),
+    SeqStep(5, Act("RFP_SAFE_OFF"), "", True, "", "RF Pulse 끄기(확인형, 확인 못 하면 W-28 재시도)를 보내고 다음 단계로 간다",
+            nowait=True),
+    SeqStep(6, Act("RF_SAFE_OFF"), "", True, "", "RF DAC D00040=0·M00200 OFF(램프다운 없음)"),
+    SeqStep(7, Act("SHUTTERS_CLOSE", {"which": "ms,s1,s2"}), "", True, "", "Main·Gun 셔터 닫기"),
+    SeqStep(8, Act("GAS_VALVES_CLOSE"), "", True, "", "Ar·O2 차단밸브 닫기"),
+    SeqStep(9, Act("GAS_FLOW_OFF"), "STOP_FLOW_OFF_TIMEOUT_SEC", True, "",
+            "MFC 유량 OFF(셔터·밸브 닫기 뒤에 두어 MFC 가 무응답이어도 PLC 쪽 닫기가 늦지 않게)"),
+    SeqStep(10, Act("IG_FILAMENT_OFF"), "", True, "", "Ion Gauge Filament OFF"),
+    SeqStep(11, Act("AWAIT", {"no": 4}), "", True, "", "DC OFF 결과"),
+)
+# 공정 출력 끄기가 끄는 PLC 코일(이 밖의 버튼 코일은 건드리지 않는다 — 시험이 표로 확인)
+OUTPUT_OFF_COILS: tuple = ("heater_run", "rf_dac_enable", "ar_valve", "o2_valve", "ms", "s1", "s2")
+
 # 화면용 짧은 이름(5-13) — 단계 번호 → 이름. desc 는 AWAIT 문구에 쓰이므로 그대로 둔다
 _STOP_LABELS = {1: "베이스 대기 정리", 2: "Main 셔터 닫기", 3: "히터 끄기", 4: "DC 끄기", 5: "RF Pulse 끄기", 6: "RF 천천히 내리기",
                 7: "RF 출력 끄기", 8: "RF Pulse 꺼짐 확인", 9: "가스 유량 끄기", 10: "MFC 밸브 열기", 11: "Gun 셔터 닫기",
                 12: "Ar·O₂ 밸브 닫기", 13: "DC 꺼짐 확인"}
 _ALL_STOP_LABELS = {1: "히터 레시피 중단", 2: "공정 중단", 3: "PLC 출력 모두 끄기", 4: "DC 끄기", 5: "가스 유량 끄기",
                     6: "MFC 밸브 열기", 7: "Ion Gauge 끄기", 8: "RF Pulse 끄기", 9: "DC 꺼짐 확인"}
+_OUTPUT_OFF_LABELS = {1: "히터 레시피 중단", 2: "공정 중단", 3: "히터 끄기", 4: "DC 끄기", 5: "RF Pulse 끄기", 6: "RF 출력 끄기",
+                      7: "셔터 닫기", 8: "Ar·O₂ 밸브 닫기", 9: "가스 유량 끄기", 10: "Ion Gauge 끄기", 11: "DC 꺼짐 확인"}
 
 
 def _labeled(seq: tuple, labels: dict) -> tuple:
@@ -384,6 +410,7 @@ def _labeled(seq: tuple, labels: dict) -> tuple:
 
 STOP_SEQUENCE = _labeled(STOP_SEQUENCE, _STOP_LABELS)
 ALL_STOP_SEQUENCE = _labeled(ALL_STOP_SEQUENCE, _ALL_STOP_LABELS)
+OUTPUT_OFF_SEQUENCE = _labeled(OUTPUT_OFF_SEQUENCE, _OUTPUT_OFF_LABELS)
 
 # 공정 시작 전 확인 규칙(process_states 의 START 전이 guard)
 START_GUARDS: tuple = ("S1", "S5", "S19", "S35", "S47")

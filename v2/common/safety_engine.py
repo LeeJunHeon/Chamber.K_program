@@ -24,10 +24,12 @@
   그 단계 한도까지 기다려 받는다(v1 정지 순서: DC OFF·RF Pulse OFF 를 보내 놓고 RF 램프다운, 그 뒤 RF Pulse 완료 대기).
 
 예외 내성(W-27 D) — 공정 쪽 on_abort·on_stop 이나 정지 순서 목록 만들기가 예외를 내도 error 사건을 남기고 정지 순서는 반드시 시작한다
-(목록을 못 만들면 ALL STOP). 정지 순서 실행(runner.run)은 try/finally — 예외가 나도 stopping 을 풀고 on_stop_done 을 부르고
-ALL STOP 순서로 대신한다. evaluate 는 규칙마다 조치를 따로 보호한다: 한 규칙의 실패가 같은 회차 다른 규칙의 조치를 지우지 않고,
+(목록을 못 만들면 공정 출력 끄기). 정지 순서 실행(runner.run)은 try/finally — 예외가 나도 stopping 을 풀고 on_stop_done 을
+부르고 공정 출력 끄기(output_off)로 대신한다. evaluate 는 규칙마다 조치를 따로 보호한다: 한 규칙의 실패가 같은 회차 다른 규칙의 조치를 지우지 않고,
 실패한 규칙은 발동 표시를 되돌려 다음 평가에서 다시 시도한다(같은 규칙의 오류 사건은 RULE_ERROR_EVERY_S 에 한 번). 중단(abort)
-규칙의 조치가 실패하면 ALL STOP 으로 대신한다(규칙이 풀릴 때까지 한 번). 예외의 traceback 은 on_internal_error(장비 쪽 — 로그 파일)로.
+규칙의 조치가 실패하면 공정 출력 끄기로 대신한다(규칙이 풀릴 때까지 한 번).
+W-30(사용자 결정 2026-12-16): 위 대신하는 끄기는 모두 output_off — 파워·가스·셔터·히터·Filament 만. 펌프·밸브까지 끄는
+all_stop 은 사람이 누르는 ALL STOP 명령 전용이다. 예외의 traceback 은 on_internal_error(장비 쪽 — 로그 파일)로.
 굳은 정지 표시(stopping 이 서 있는데 살아 있는 정지 순서 스레드가 없음)는 stuck() 으로 알 수 있다(W-27 E).
 """
 from __future__ import annotations
@@ -203,7 +205,7 @@ class SafetyEngine:
         self._fired: Dict[str, bool] = {}
         self._lock = threading.Lock()
         self.run_reason: Optional[str] = None      # 이번 공정의 run_end 사유(처음 걸린 중단)
-        self.stopping: Optional[str] = None        # None · "stop" · "abort" · "all_stop"
+        self.stopping: Optional[str] = None        # None · "stop" · "abort" · "all_stop" · "output_off"(W-30)
         self.runner = StepRunner(clock, handlers, self._emit, bench=lambda: self.bench)
         self.last_fire_t: Dict[str, float] = {}
         self.seq_results: Dict[str, List[tuple]] = {}
@@ -212,7 +214,9 @@ class SafetyEngine:
         self.bench_info_rules: frozenset = frozenset()   # bench_skip 을 info 로 남길 규칙(나머지는 warn)
         self.on_internal_error: Optional[Callable[[str, BaseException], None]] = None   # traceback 기록(장비 쪽이 정한다)
         self._rule_err_t: Dict[str, float] = {}    # 규칙 → 마지막 조치 예외 사건 시각
-        self._fallback_done: set = set()           # 조치 실패로 ALL STOP 을 대신한 규칙(풀릴 때까지 한 번)
+        self._fallback_done: set = set()           # 조치 실패로 공정 출력 끄기를 대신한 규칙(풀릴 때까지 한 번)
+        self._output_off_busy = False              # 공정 출력 끄기 순서가 도는 중(W-30 A — 겹친 요청은 사건만)
+        self._output_off_prev: Optional[str] = None  # 공정 출력 끄기를 시작할 때 서 있던 정지 표시
 
     # ───────── 이벤트 ─────────
     def _emit(self, e: SafetyEvent) -> None:
@@ -306,9 +310,9 @@ class SafetyEngine:
                     self._internal("fire", e, rule=r.id, text=f"{r.id} 조치")
                 if r.cls == "abort" and r.id not in self._fallback_done:
                     self._fallback_done.add(r.id)
-                    self._emit(SafetyEvent("error", r.id, "RULE_ACTION_FAILED", f"{r.id} 중단 조치 실패 — ALL STOP 으로 대신",
+                    self._emit(SafetyEvent("error", r.id, "RULE_ACTION_FAILED", f"{r.id} 중단 조치 실패 — 공정 출력 끄기로 대신",
                                            "error", t))
-                    self.all_stop()
+                    self.output_off(f"{r.id} 중단 조치 실패", "RULE_ACTION_FAILED")      # W-30 B(펌프·밸브는 그대로)
         for r in release:
             self._fallback_done.discard(r.id)
             self._emit(SafetyEvent("released", r.id, "", "", "info", t))
@@ -395,7 +399,7 @@ class SafetyEngine:
         return True
 
     def _start_named(self, name: str, make: Callable[[], List[Step]]) -> None:
-        """정지 순서 목록을 만들어 시작 — 목록을 못 만들면 error 사건 + ALL STOP(W-27 D)."""
+        """정지 순서 목록을 만들어 시작 — 목록을 못 만들면 error 사건 + 공정 출력 끄기(W-27 D → W-30 B)."""
         try:
             steps = make()
         except Exception as e:
@@ -403,7 +407,7 @@ class SafetyEngine:
             with self._lock:
                 if self.stopping == name:
                     self.stopping = None
-            self.all_stop()
+            self.output_off(f"{name} 정지 순서 목록을 만들지 못함", "PROGRAM_INTERNAL_ERROR")
             self._call_process("on_stop_done", name)
             return
         self._start_seq(name, steps)
@@ -439,8 +443,41 @@ class SafetyEngine:
             steps = self.all_stop_fallback_steps()
         self._start_seq("all_stop", steps)
 
+    def output_off(self, why: str, code: str = "AUTO_OUTPUT_OFF") -> bool:
+        """공정 출력 끄기(W-30 A) — 프로그램이 스스로 끌 때. 파워·가스·셔터·히터·Filament 만(펌프·밸브는 사람이 누르는 ALL STOP
+        에만). ALL STOP 처럼 정지 표시와 무관하게 따로 돈다. 이미 도는 중이면 사건만 남기고 False. why = 사람이 읽는 이유,
+        code = 공정 중단 사유(run_end reasonCode — 공정이 이미 다른 사유로 중단 중이면 그 사유가 남는다)."""
+        t = self.clock.wall()
+        with self._lock:
+            if self._output_off_busy:
+                busy = True
+            else:
+                busy, self._output_off_busy = False, True
+                self._output_off_prev = self.stopping   # 앞서 돌던 정지 순서는 그대로 돈다 — 끝날 때 그것이 살아 있으면 되돌림
+                self.stopping = "output_off"
+                if self.process.active and self.run_reason is None:
+                    self.run_reason = code
+        if busy:
+            self._emit(SafetyEvent("also", "OUTPUT_OFF", "AUTO_OUTPUT_OFF", f"공정 출력 끄기 진행 중 — {why}, 이벤트만",
+                                   "warn", t))
+            return False
+        self._emit(SafetyEvent("output_off", "OUTPUT_OFF", "AUTO_OUTPUT_OFF", f"공정 출력 끄기 — {why}", "error", t))
+        try:
+            steps = self.output_off_steps(code)
+        except Exception as e:                        # 목록을 못 만들면 조건 없이 표 그대로
+            self._internal("output_off_steps", e, rule="output_off", text="공정 출력 끄기 목록")
+            steps = self.output_off_fallback_steps(code)
+        self._start_seq("output_off", steps)
+        return True
+
     # 장비 쪽이 덮어쓴다
     def stop_steps(self, skip=()) -> List[Step]:
+        return []
+
+    def output_off_steps(self, code: str = "AUTO_OUTPUT_OFF") -> List[Step]:
+        return []
+
+    def output_off_fallback_steps(self, code: str = "AUTO_OUTPUT_OFF") -> List[Step]:
         return []
 
     def all_stop_steps(self) -> List[Step]:
@@ -458,7 +495,7 @@ class SafetyEngine:
             failed = False
             try:
                 res = self.runner.run(name, steps)
-            except Exception as e:                    # 실행기 예외 — stopping 을 풀고 ALL STOP 으로 대신(W-27 D)
+            except Exception as e:                    # 실행기 예외 — stopping 을 풀고 공정 출력 끄기로 대신(W-27 D → W-30 B)
                 failed = True
                 self._internal("runner", e, rule=name, text=f"{name} 정지 순서 실행")
             finally:
@@ -466,11 +503,17 @@ class SafetyEngine:
                 with self._lock:
                     if self.stopping == name:
                         self.stopping = None
-                if failed and name != "all_stop":
+                    if name == "output_off":
+                        self._output_off_busy = False
+                        prev = self._output_off_prev     # 공정 출력 끄기가 먼저 끝나도 앞서 돌던 정지 순서의 표시는 남긴다(W-30)
+                        if self.stopping is None and prev and any(
+                                x.is_alive() and getattr(x, "name", "") == f"safety-{prev}" for x in list(self._threads)):
+                            self.stopping = prev
+                if failed and name not in ("all_stop", "output_off"):
                     try:
-                        self.all_stop()
+                        self.output_off(f"{name} 정지 순서 실행 실패", "PROGRAM_INTERNAL_ERROR")
                     except Exception as e:
-                        self._internal("all_stop", e, rule=name, text="대신하는 ALL STOP")
+                        self._internal("output_off", e, rule=name, text="대신하는 공정 출력 끄기")
                 try:
                     self.process.on_stop_done(name)
                 except Exception as e:

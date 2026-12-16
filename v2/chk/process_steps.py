@@ -337,7 +337,7 @@ class StepRunner:
             if not cur.issued:
                 cur.issued = True
                 btn, on = s.params
-                self.plc.set_button(PLC_BUTTON_ADDR.get(btn, btn), bool(on), on_done=self._done_cb(cur))
+                self.plc.set_button(PLC_BUTTON_ADDR.get(btn, btn), bool(on), on_done=self._done_cb(cur), by="process")
             if cur.done and cur.err:
                 return ("fail", "PLC_CMD_FAILED")
             return "next" if now - cur.t0 >= PLC_SETTLE_S - 1e-9 else "wait"

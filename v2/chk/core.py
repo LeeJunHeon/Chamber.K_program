@@ -145,7 +145,7 @@ class ChkCore:
         if kind == "BUZZ_STOP":
             if not self._plc_up():
                 return "LINK_DOWN"
-            self.plc.set_button("buzz_stop", True)
+            self.plc.set_button("buzz_stop", True, by="hmi" if source == Source.HMI else "web")
             self._note_plc_manual("buzz_stop", True, source, by)
             return None
         if kind in ("PROCESS_START", "RECIPE_START"):
@@ -200,7 +200,7 @@ class ChkCore:
             if not self._plc_up():
                 return "LINK_DOWN"
             btn = {b.target: b for b in C.PLC_BUTTONS}[a["target"]]
-            self.plc.set_button(btn.addr, bool(a["on"]))
+            self.plc.set_button(btn.addr, bool(a["on"]), by="hmi" if source == Source.HMI else "web")
             self._note_plc_manual(btn.target, bool(a["on"]), source, by)
             return None
         if kind == "HEATER_RECIPE_RUN" and "steps" not in a:

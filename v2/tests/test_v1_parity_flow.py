@@ -150,7 +150,7 @@ class _Plc:
     def heater_set_sv(self, v, on_done=None):
         self.calls.append(("sv", v))
 
-    def heater_run(self, on, on_done=None):
+    def heater_run(self, on, on_done=None, by=None):      # by = 누가 썼는지(W-30 D)
         self.calls.append(("run", on))
 
 

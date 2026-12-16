@@ -931,8 +931,8 @@ class ProcessEngine:
                                                          "items": list(self.left), "level": "info"}))
                 self.left, self.cleaning = {}, False
                 return
-            if kind == "all_stop":
-                self.left = {}                                    # ALL STOP 은 전부 끈다 — 남긴 기록도 지움
+            if kind in ("all_stop", "output_off"):
+                self.left = {}                                    # ALL STOP·공정 출력 끄기(W-30)는 공정 출력을 모두 끈다 — 남긴 기록도 지움
                 self.heater.drop_handover()
             if not self.row_is_process:
                 return
@@ -1294,7 +1294,7 @@ class ProcessEngine:
             if self.state not in ACT or self.runner is None:
                 return
             eng = self.safety.engine if self.safety is not None else None
-            if eng is not None and eng.stopping in ("abort", "stop", "all_stop") and self.state != "STOPPING":
+            if eng is not None and eng.stopping in ("abort", "stop", "all_stop", "output_off") and self.state != "STOPPING":
                 # 정지 순서가 도는데 공정이 아직 진행 상태(on_abort·on_stop 이 예외로 끝남) — 스텝을 더 돌리지 않고 정지 상태로
                 # (정지 순서가 끈 출력을 다음 스텝이 다시 켜지 않게, W-27 D)
                 kind, code = (("aborted", "USER_STOP") if eng.stopping == "stop"
@@ -1407,7 +1407,7 @@ class ProcessEngine:
             first = next(i for i, x in enumerate(r.steps) if x.block == b.index)
             opened = r.idx > first or (cur is not None and cur.issued)
             if opened:
-                self.plc.set_button("ms", False)
+                self.plc.set_button("ms", False, by="process")
                 out.append("Main 셔터 닫음")
         elif kind == "base":
             last = getattr(self.ig, "last", None)
@@ -1450,7 +1450,7 @@ class ProcessEngine:
             self.paused = {"t0": now, "at": self.clock.wall(), "no": b_no, "type": b_type, "label": b_label, "kind": kind,
                            "by": by, "source": source, "remainS": remain, "warned": False, "msClosed": False}
             if kind == "main":
-                self.plc.set_button("ms", False)
+                self.plc.set_button("ms", False, by="process")
                 self.paused["msClosed"] = True
             self.pauses += 1
             self._ctl_event("pause", "PROCESS_PAUSE", f"블록 {b_no} 일시정지 ({by or source})",
@@ -1508,7 +1508,7 @@ class ProcessEngine:
         if s is not None and s.action == "IG_BASE_WAIT" and self.base.get("relight_t0") is not None:
             self.base["relight_t0"] += dur
         if resumed and p.get("msClosed"):
-            self.plc.set_button("ms", True)
+            self.plc.set_button("ms", True, by="process")
         return dur
 
     def _pause_tick(self, now: float) -> None:
@@ -1666,7 +1666,7 @@ class ProcessEngine:
         if not cur.issued:
             cur.issued = True
             self.rfc.stop()
-            self.plc.rf_off()
+            self.plc.rf_off(by="process")
             self.rf_on = False
         return "next" if now - cur.t0 >= POWER_STOP_SETTLE_S else "wait"
 
@@ -1739,7 +1739,7 @@ class ProcessEngine:
                 if "RF_SAFE_OFF" in hs:
                     hs["RF_SAFE_OFF"]({}, done)
                 else:
-                    self.plc.rf_off(on_done=lambda res: done(None))
+                    self.plc.rf_off(on_done=lambda res: done(None), by="process")
             self.clock.start_thread(run, "rf-rampdown")
         if cur.done:
             self.rf_on = False

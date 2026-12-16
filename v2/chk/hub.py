@@ -209,7 +209,8 @@ class MessageHub:
             reason = getattr(e, "reason", None)
             dev = getattr(e, "device", None) or name.replace("Event", "").lower()
             data = getattr(e, "data", None)
-            self._event("warn" if reason else "info", (reason or getattr(e, "kind", "?")).upper(), None,
+            level = getattr(e, "level", None) or ("warn" if reason else "info")    # PlcEvent.level(W-30 D — 사유 코드가 있는 info)
+            self._event(level, (reason or getattr(e, "kind", "?")).upper(), None,
                         getattr(e, "detail", ""), {"source": dev, "kind": getattr(e, "kind", None),
                                                    "data": data if data else None})
 

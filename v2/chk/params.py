@@ -385,14 +385,15 @@ PARAMS: tuple = (
        desc="PLC 안전 비트(MV·인터락·히터)를 읽는 주기입니다. 기본 250 ms 면 1초에 4번 읽고, 그중 정각 회차 값을 1초 "
             "기록에 씁니다.",
        v1_default=200, note="v1 200 ms(상대 타이머)"),
-    _p("TICK_STALL_ALL_STOP_SEC", "tick", "1초 처리 멈춤 ALL STOP", "s", F, 5.0, 2.0, 30.0, safety=H, src=_V2,
-       desc="1초 기록 한 줄이 이 시간 동안 하나도 닫히지 않거나 1초 처리 스레드가 죽으면, 따로 도는 감시가 안전 규칙 상태와 관계없이 "
-            "ALL STOP 을 한 번 합니다. 1초 처리가 멈추면 안전 규칙·히터 하트비트·공정이 모두 멈추기 때문입니다.",
-       note="W-27 B — chk/watchdog.TickWatchdog(스레드 tick-watch). 기준 = TickLoop.last_row_mono. 다시 행이 닫히면 풀린다."),
-    _p("INTERNAL_ERROR_ALL_STOP_COUNT", "tick", "같은 처리 연속 오류 ALL STOP", "회", I, 3, 1, 20, safety=H, src=_V2,
+    _p("TICK_STALL_ALL_STOP_SEC", "tick", "1초 처리 멈춤 공정 출력 끄기", "s", F, 5.0, 2.0, 30.0, safety=H, src=_V2,
+       desc="1초 기록 한 줄이 이 시간 동안 하나도 닫히지 않거나 1초 처리 스레드가 죽으면, 따로 도는 감시가 켜진 파워·가스·셔터·"
+            "히터·Filament 를 한 번 끕니다. 펌프·밸브는 그대로이며 켜진 출력이 없으면 알림만 남깁니다.",
+       note="W-27 B — chk/watchdog.TickWatchdog(스레드 tick-watch). 기준 = TickLoop.last_row_mono. 다시 행이 닫히면 풀린다. "
+            "W-30 B: 예전 ALL STOP → 공정 출력 끄기(OUTPUT_OFF_SEQUENCE), outputs_on() 일 때만. 키 이름은 그대로(설정 키 삭제 금지)."),
+    _p("INTERNAL_ERROR_ALL_STOP_COUNT", "tick", "같은 처리 연속 오류 공정 출력 끄기", "회", I, 3, 1, 20, safety=H, src=_V2,
        desc="1초 처리 가운데 제어에 쓰는 호출(PLC·Ion Gauge 1초 처리, 공정, 히터, 안전 규칙)이 이 횟수만큼 이어서 프로그램 오류를 "
-            "내고 출력(파워·가스·히터·Filament)이 켜져 있으면 ALL STOP 을 한 번 합니다. 한 번 오류면 공정 중단·히터 끄기만 합니다.",
-       note="W-27 A — ChkSystem._internal_error. 성공하면 횟수를 다시 센다."),
+            "내고 출력이 켜져 있으면 파워·가스·셔터·히터·Filament 를 한 번 끕니다. 한 번 오류면 공정 중단·히터 끄기만 하고 펌프·밸브는 늘 그대로입니다.",
+       note="W-27 A — ChkSystem._internal_error. 성공하면 횟수를 다시 센다. W-30 B: 예전 ALL STOP → 공정 출력 끄기. 키 이름은 그대로."),
     _p("PLC_READ_DEADLINE_MS", "tick", "PLC 읽기 마감", "ms", I, 400, 100, 900, apply=RESTART, src=_V2,
         desc="PLC 한 번 읽기(재시도 포함)가 끝나야 하는 한도로, 넘기면 그 읽기는 무응답으로 끝납니다. 1초 수집과 내부 폴링이 모두 "
              "이 한도를 쓰며, '1초 수집 마감' 이하이고 'PLC 내부 폴링 주기'의 2배 이하여야 합니다."),
@@ -469,6 +470,14 @@ PARAMS: tuple = (
        src="main.py:3839", desc="공정 중 MV 인터락 신호가 이 시간 이상 이어서 꺼져 있으면 공정을 중단합니다. 이보다 짧게 끊겼다 돌아오면 기록만 "
                                 "남깁니다.",
                            note="MV_INTERLOCK 이 이만큼 연속 OFF 면 중단(S3), 순간 끊김은 기록만."),
+    _p("PLC_CMD_ATTRIB_SEC", "plc", "PLC 명령 변화 인정 시간", "s", F, 3.0, 0.5, 30.0, safety=L, apply=LIVE, src=_V2,
+       desc="프로그램이 PLC 코일에 쓴 뒤 이 시간 안에 그 코일이 같은 값으로 바뀌면 명령에 의한 변화로 기록합니다. 이 시간이 "
+            "지나 바뀌면 명령 없이 바뀐 것으로 보고 경고를 냅니다.",
+       note="W-30 D: 쓰기를 실행한 순간부터 잰다. 폴링 250 ms·쓰기 줄 대기를 넉넉히 덮도록 3 s."),
+    _p("PLC_CHANGE_GROUP_SEC", "plc", "PLC 명령 없는 변화 묶음 시간", "s", F, 2.0, 0.5, 30.0, safety=L, apply=LIVE, src=_V2,
+       desc="명령 없이 바뀐 코일·센서를 첫 변화부터 이 시간 동안 모아 경고 하나로 냅니다. 센서 변화를 앞에 적어 Water 꺼짐 같은 "
+            "원인을 먼저 보입니다.",
+       note="W-30 D: 래더 연쇄 동작(냉각수 끊김 → Turbo·Rotary·MV OFF)이 한 줄로 남게."),
     _p("BLACKBOX_SECONDS", "plc", "PLC 블랙박스 길이", "s", I, 60, 10, 600, safety=L,
        apply=RESTART, src="device/PLC.py:178 (deque 300 × 200 ms)",
         desc="PLC 내부 폴링 값을 최근 이 시간만큼 메모리에 담아 두는 블랙박스 길이입니다. PLC 통신 끊김 알림·재기동 감지 때 "
@@ -1211,8 +1220,8 @@ PARAMS: tuple = (
     # ───────────── 정지(stop) ─────────────
     _p("STOP_FLOW_OFF_TIMEOUT_SEC", "stop", "STOP 유량 OFF 확인 한도(채널당)", "s", F, 6.0, 2.0, 60.0,
        src="controller/process_controller.py:31",
-        desc="STOP·ALL STOP 정지 순서의 가스 유량 정지 단계에서 유량 꺼짐 확인을 기다리는 한도입니다. 넘으면 기다리지 않고 "
-             "다음 단계로 넘어갑니다."),
+        desc="STOP·ALL STOP·공정 출력 끄기 순서의 가스 유량 정지 단계에서 유량 꺼짐 확인을 기다리는 한도입니다. 넘으면 기다리지 "
+             "않고 다음 단계로 넘어갑니다."),
     _p("STOP_EXHAUST_WAIT_SEC", "stop", "STOP MFC 밸브 열기(배기) 대기", "s", F, 8.0, 1.0, 60.0,
        src="controller/process_controller.py:1922",
         desc="STOP·ALL STOP 정지 순서의 MFC 밸브 열기(배기) 단계에서 밸브 열림 확인을 기다리는 한도입니다. 넘으면 기다리지 "

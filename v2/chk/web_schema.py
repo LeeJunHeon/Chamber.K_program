@@ -119,13 +119,18 @@
                 (PLC 끊김에도 받는다), 정지 순서 4·5단계 조건 문구(행이 쓰거나 켜졌을 수 있으면)
                 버전 28(W-29): 기록 상태 — 새 설정 RECORDER_RECOVER_SEC, 사유 RECORDER_FAILED·RECORDER_RECOVERED,
                 사건 종류 app recorder_failed(warn)·recorder_recovered(info), state.recorder {ok, writeErrors, dropped, lastError}
+                버전 29(W-30): 프로그램이 스스로 끌 때는 공정 출력만 — outputOffSequence(고정, 펌프·밸브 없음), 사건 종류
+                safety output_off(error AUTO_OUTPUT_OFF)·plc uncommanded_change(warn)·commanded_change·input_change·
+                change_track_error(info), 사유 AUTO_OUTPUT_OFF·PLC_UNCOMMANDED_CHANGE·PLC_COMMANDED_CHANGE·PLC_INPUT_CHANGE,
+                새 설정 PLC_CMD_ATTRIB_SEC·PLC_CHANGE_GROUP_SEC, W-27 설정·사유 이름을 ALL STOP → 공정 출력 끄기로
   crossRules    키 사이 규칙 설명 · dropped v2 에서 뺀 v1 키
   commands      명령(종류·경로·역할·허용 상태·조건·인자·benchOk) · preconditions · reasons(사유 코드) · plcButtons.
                 benchOk = bench(장비 쓰기 금지)에서도 받는 명령 — false 인 명령은 bench 에서 BENCH_READ_ONLY 로 거부된다
   recipe        행 레시피 열(rf_pulse_freq 는 kHz, zeroIsEmpty 열은 0 = 빈 값) · 히터 레시피 열
   blocks        블록 정의(종류·값·단위·범위·기본값·설명) + 감시 항목·조건 값·한도·값 사이 규칙(valueRules)
   adjust        공정 중 수정 항목(장비 → 세부, 형식·범위·적용 방식·판정)
-  stopSequence  STOP·이상 중단·행 끝 정지 단계(고정 — 정상 끝 정지만 end_stop skip, 파워 단계 제외) · allStopSequence(고정)
+  stopSequence  STOP·이상 중단·행 끝 정지 단계(고정 — 정상 끝 정지만 end_stop skip, 파워 단계 제외) · allStopSequence(고정 —
+                사람이 누르는 ALL STOP) · outputOffSequence(고정 — 프로그램이 스스로 끄는 공정 출력 끄기, W-30)
   states        공정 상태 이름 · events 웹이 받는 공정 기록 이벤트(종류·data 키)
   eventKinds    event 메시지의 (context.source, context.kind) → 화면 이름·level(main 평소 로그 / detail 상세에서만).
                 warn·error·critical 은 표와 상관없이 늘 보이고, 표에 없는 짝은 detail 로 본다
@@ -157,7 +162,7 @@ from v2.chk import recipe as RC
 from v2.chk import safety_rules as SR
 from v2.chk import snapshot_fields as SF
 
-EXPORT_VERSION = 28
+EXPORT_VERSION = 29
 
 # 웹이 받는 공정 기록 이벤트(ProcEvent kind → data 키) — 웹 단계에서 그대로 event·run_* 메시지로 올린다
 EVENTS: tuple = (
@@ -303,9 +308,14 @@ EVENT_DESC: Dict[tuple, str] = {
     ("app", "power_settings_unread"): "윈도우 전원 설정을 읽지 못했습니다. 설정은 바꾸지 않았습니다.",
     ("app", "internal_error"): "프로그램 처리 하나에서 오류가 났습니다. 다른 처리는 계속하며, 공정·히터에 쓰는 처리면 공정을 멈추고 히터를 끕니다.",
     ("app", "internal_recovered"): "오류가 나던 프로그램 처리가 다시 정상으로 돌았습니다.",
-    ("app", "internal_error_repeated"): "같은 처리가 이어서 오류를 내 켜진 출력을 ALL STOP 으로 모두 껐습니다.",
-    ("app", "tick_stalled"): "1초 처리가 멈춰 안전 확인을 할 수 없어 ALL STOP 으로 모두 껐습니다. 프로그램을 다시 시작하세요.",
-    ("app", "thread_died"): "프로그램 처리 하나가 오류로 끝났습니다. 1초 처리나 정지 순서면 ALL STOP 으로 모두 껐습니다.",
+    ("app", "internal_error_repeated"): "같은 처리가 이어서 오류를 내 켜진 공정 출력을 껐습니다. 펌프·밸브는 그대로입니다.",
+    ("app", "tick_stalled"): "1초 처리가 멈춰 안전 확인을 할 수 없어 켜진 공정 출력을 껐습니다. 펌프·밸브는 그대로이니 프로그램을 다시 시작하세요.",
+    ("app", "thread_died"): "프로그램 처리 하나가 오류로 끝났습니다. 1초 처리나 정지 순서이고 공정 출력이 켜져 있었으면 그 출력을 껐습니다.",
+    ("safety", "output_off"): "프로그램이 스스로 파워·가스·셔터·히터·Filament 를 껐습니다. 펌프·밸브·Vent·Door 는 그대로입니다.",
+    ("plc", "uncommanded_change"): "프로그램이 쓰지 않았는데 PLC 코일이 바뀌었거나 Water·Air 입력이 꺼졌습니다. 설비 상태와 PLC 래더 동작을 확인하세요.",
+    ("plc", "commanded_change"): "노트북·웹 명령이나 공정·안전 순서·히터 제어가 PLC 코일을 바꿨습니다. 누가 바꿨는지 함께 남깁니다.",
+    ("plc", "input_change"): "PLC 센서 입력이 바뀌었습니다(기록용).",
+    ("plc", "change_track_error"): "PLC 값 변화를 비교하다 오류가 났습니다. 제어는 그대로입니다.",
     ("app", "recorder_failed"): "노트북 기록 파일에 저장하지 못하고 있습니다. 제어는 그대로이며, 노트북 저장 공간과 기록 폴더를 확인하세요.",
     ("app", "recorder_recovered"): "노트북 기록 파일에 다시 저장합니다. 실패한 동안의 기록은 빠져 있습니다.",
     ("inventory", "targets_read_failed"): "재고관리에서 장착 타겟을 읽지 못했습니다. 공정은 그대로 진행합니다.",
@@ -430,6 +440,9 @@ EVENT_KINDS: tuple = (
     ("app", "internal_error", "프로그램 오류", _M), ("app", "internal_recovered", "프로그램 오류 뒤 정상", _M),
     ("app", "internal_error_repeated", "같은 처리 오류 반복", _M), ("app", "tick_stalled", "1초 처리 멈춤", _M),
     ("app", "thread_died", "프로그램 처리 멈춤", _M),
+    ("safety", "output_off", "공정 출력 끄기", _M),
+    ("plc", "uncommanded_change", "PLC 명령 없이 바뀜", _M), ("plc", "commanded_change", "PLC 명령으로 바뀜", _D),
+    ("plc", "input_change", "PLC 센서 바뀜", _D), ("plc", "change_track_error", "PLC 변화 비교 오류", _D),
     ("app", "recorder_failed", "기록 저장 실패", _M), ("app", "recorder_recovered", "기록 저장 복구", _M),
     ("process", "targets", "장착 타겟 채움", _M),
     ("inventory", "targets_read_failed", "장착 타겟 읽기 실패", _M), ("inventory", "targets_read_ok", "장착 타겟 읽기 복구", _D),
@@ -595,6 +608,8 @@ def definitions() -> Dict[str, Any]:
                                         f"'{BK.AUTO_END_STOP_LABEL}', auto)를 덧붙인다 — 공정이 끝날 때 파워는 항상 끈다",
                          "desc": "STOP·이상 중단은 표 전체(고정). 정상 끝 정지(end_stop 블록)만 skip 으로 1·2·3·9·10·11·12 를 뺄 수 있다"},
         "allStopSequence": {"fixed": True, "steps": [_seq(s) for s in SR.ALL_STOP_SEQUENCE]},
+        "outputOffSequence": {"fixed": True, "steps": [_seq(s) for s in SR.OUTPUT_OFF_SEQUENCE],
+                              "keeps": "Rotary·Turbo·RV·FV·MV·Vent·Door·Ionizer·부저는 건드리지 않는다"},
         "states": [{"name": s.name, "label": s.label, "kind": s.kind.value} for s in PS.STATES],
         "events": [{"kind": k, "label": lab, "data": list(keys)} for k, lab, keys in EVENTS],
         "eventKinds": [{"source": s, "kind": k, "label": EVENT_LABEL.get((s, k), lab), "level": lv,

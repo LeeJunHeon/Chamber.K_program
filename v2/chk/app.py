@@ -592,7 +592,7 @@ class App:
                 def fin(r):
                     res["r"] = r.status
                     self.clock.notify()
-                s.plc.heater_run(False, on_done=fin)
+                s.plc.heater_run(False, on_done=fin, by="shutdown")
                 ok = self.clock.wait_until(self.clock.monotonic() + SHUTDOWN_HEATER_WAIT_S, lambda: "r" in res)
                 self.log.info("히터 RUN=0 쓰기: %s", res["r"] if ok else "시간 초과")
         self._teardown()
@@ -658,13 +658,13 @@ class App:
             if hasattr(p, ctl):
                 getattr(p, ctl).stop()
         s.dc.output_off_confirmed(on_done=cb("DC OFF"))
-        s.plc.rf_off(on_done=cb("RF DAC 0·enable OFF"))
+        s.plc.rf_off(on_done=cb("RF DAC 0·enable OFF"), by="shutdown")
         if s.enabled["rfpulse"]:
             s.rfp.rf_off_confirmed(on_done=cb("RF Pulse OFF"))
         if h.recipe_running:
             h.recipe_abort("PROGRAM_EXIT")
             sent.append("히터 레시피 중단")
-        s.plc.heater_run(False, on_done=cb("히터 RUN=0"))
+        s.plc.heater_run(False, on_done=cb("히터 RUN=0"), by="shutdown")
         t_sent = clk.monotonic() - t0
         s.recorder.flush(1.0)
         clk.wait_until(t0 + FORCE_DEADLINE_S, lambda: all(done.values()))

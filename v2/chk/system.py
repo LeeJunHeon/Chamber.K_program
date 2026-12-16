@@ -15,10 +15,11 @@
 - 1초 처리 보호(W-27 A): 1초 루프의 각 호출(읽기 보내기·tick 훅·extra·행 닫기·sink)과 행 처리의 각 호출을 따로 보호 —
   예외는 traceback 을 로그 파일(로거 chk)·기록(INTERNAL_ERROR, 어디서·파일:줄)에 남기고 웹에 error 사건(source app)을 보낸 뒤
   다음 호출을 계속한다. 제어에 직결된 호출(CONTROL_CALLS)이 실패하면 공정 중이면 공정 중단(PROGRAM_INTERNAL_ERROR),
-  히터 레시피·히터 운전 중이면 히터를 끈다. 같은 호출이 INTERNAL_ERROR_ALL_STOP_COUNT 번 이어서 실패하고 출력이 켜져 있으면 ALL STOP.
-  같은 곳의 반복 오류는 처음·ALL STOP 판정·REPORT_EVERY 번마다만 알린다(성공하면 회복 사건 한 번).
-- 감시(W-27 B·C): watchdog.TickWatchdog — 1초 기록이 TICK_STALL_ALL_STOP_SEC 동안 닫히지 않거나 tick 스레드가 죽으면 ALL STOP.
-  처리하지 않은 스레드 예외(watchdog.install_excepthooks — app)는 thread_died — tick·safety-* 이면 ALL STOP.
+  히터 레시피·히터 운전 중이면 히터를 끈다. 같은 호출이 INTERNAL_ERROR_ALL_STOP_COUNT 번 이어서 실패하고 출력이 켜져 있으면 공정 출력 끄기(W-30 — 예전 ALL STOP).
+  같은 곳의 반복 오류는 처음·끄기 판정·REPORT_EVERY 번마다만 알린다(성공하면 회복 사건 한 번).
+- 감시(W-27 B·C): watchdog.TickWatchdog — 1초 기록이 TICK_STALL_ALL_STOP_SEC 동안 닫히지 않거나 tick 스레드가 죽으면 출력이 켜져 있을 때만 공정 출력 끄기.
+  처리하지 않은 스레드 예외(watchdog.install_excepthooks — app)는 thread_died — tick·safety-* 이고 출력이 켜져 있으면 공정 출력 끄기.
+  프로그램이 스스로 끌 때는 공정 출력만(W-30, 사용자 결정 2026-12-16) — 버튼 코일 15개를 전부 끄는 ALL STOP 은 사람이 누르는 버튼 전용.
 """
 from __future__ import annotations
 
@@ -62,12 +63,12 @@ STREAK = {"plc": "PLC_FAIL_STREAK", "mfc": "MFC_FAIL_STREAK", "dc": "DC_FAIL_STR
 PARITY_CHAR = {"none": "N", "odd": "O", "even": "E"}      # 설정 글자 → pyserial
 EVENTS_KEEP = 20000                # 최근 내부 이벤트(링 버퍼) — 시험 하니스 기본
 
-# 제어에 직결된 호출(W-27 A) — 실패하면 공정 중단·히터 끄기, 이어서 실패하면 ALL STOP
+# 제어에 직결된 호출(W-27 A) — 실패하면 공정 중단·히터 끄기, 이어서 실패하면 공정 출력 끄기(W-30)
 CONTROL_CALLS = frozenset({"plc.on_tick", "ig.on_tick", "process.on_tick_start", "process.on_row", "heater.on_tick",
                            "safety.on_row", "row.view", "bus.begin", "bus.close", "safety.on_poll", "heater.on_poll"})
-REPORT_EVERY = 60                  # 같은 곳이 이어서 실패하면 이 횟수마다 한 번 더 알린다(처음·ALL STOP 판정은 늘)
+REPORT_EVERY = 60                  # 같은 곳이 이어서 실패하면 이 횟수마다 한 번 더 알린다(처음·끄기 판정은 늘)
 PROGRAM_INTERNAL_ERROR = "PROGRAM_INTERNAL_ERROR"
-STOP_THREADS = ("tick",)           # 죽으면 ALL STOP 하는 스레드(이 이름 또는 safety- 로 시작)
+STOP_THREADS = ("tick",)           # 죽으면 (출력이 켜져 있을 때) 공정 출력 끄기 하는 스레드(이 이름 또는 safety- 로 시작)
 log = logging.getLogger("chk")
 
 
@@ -278,7 +279,7 @@ class ChkSystem:
         self._err_lock = threading.Lock()
         self._err_streak: Dict[str, int] = {}
         self._err_total: Dict[str, int] = {}
-        self._err_acted: Dict[str, set] = {}          # 이번 연속 실패에서 한 조치(heater·all_stop)
+        self._err_acted: Dict[str, set] = {}          # 이번 연속 실패에서 한 조치(heater·output_off)
         self._rec = {"bad": False, "w": 0, "d": 0, "w0": 0, "d0": 0, "last_bad": 0.0, "written": 0}   # 기록 상태(W-29 L)
         self.safety.engine.on_internal_error = lambda where, e: self._internal_error(where, e)
         # 삼키던 예외(W-29 N) — 듣는 쪽·사건 전달·명령 처리: traceback 로그 + error 사건(같은 곳은 처음·REPORT_EVERY 번마다)
@@ -463,11 +464,11 @@ class ChkSystem:
             if getattr(h, "recipe_running", False):
                 self._guarded("heater.recipe_abort", lambda: h.recipe_abort(PROGRAM_INTERNAL_ERROR))
             self._guarded("heater.force_off", lambda: eng._do(Act("HEATER_FORCE_OFF"), "program", self.clock.wall()))
-        if n >= lim and "all_stop" not in acted and self.outputs_on():
-            acted.add("all_stop")
+        if n >= lim and "output_off" not in acted and self.outputs_on():
+            acted.add("output_off")
             self._sysev("internal_error_repeated", "INTERNAL_ERROR_REPEATED",
-                        f"{where} 가 {n}번 이어서 프로그램 오류 — 출력이 켜져 있어 ALL STOP", "error", where=where, count=n)
-            self.safety.all_stop()
+                        f"{where} 가 {n}번 이어서 프로그램 오류. 출력이 켜져 있어 공정 출력 끄기", "error", where=where, count=n)
+            self.safety.output_off(f"{where} 가 {n}번 이어서 프로그램 오류", PROGRAM_INTERNAL_ERROR)   # W-30 B(펌프·밸브는 그대로)
 
     def outputs_on(self) -> bool:
         """켜졌을 수 있는 출력(파워·가스·히터·필라멘트·RF 허용)이 있나 — 공정·정지 순서 중이면 참. 펌프·밸브(MV)는 세지 않는다."""
@@ -496,22 +497,29 @@ class ChkSystem:
         return False
 
     def tick_stalled(self, why: str) -> None:
-        """감시(W-27 B) — 1초 처리 멈춤·스레드 죽음: 안전 규칙 상태와 관계없이 ALL STOP 한 번."""
-        log.error("1초 처리 멈춤 — %s — ALL STOP", why)
-        self._sysev("tick_stalled", "TICK_STALLED", f"{why} — ALL STOP", "error", rows=self.loop.rows)
-        self.safety.all_stop()
+        """감시(W-27 B) — 1초 처리 멈춤·스레드 죽음: 안전 규칙 상태와 관계없이, 출력이 켜져 있으면 공정 출력 끄기 한 번
+        (W-30 B — 예전 무조건 ALL STOP). 출력이 없으면(진공만 잡아 둔 대기) error 사건·로그만 — 펌프·MV 는 그대로."""
+        act = self.outputs_on()
+        tail = "공정 출력 끄기" if act else "켜진 출력이 없어 끄지 않음"
+        log.error("1초 처리 멈춤 — %s — %s", why, tail)
+        self._sysev("tick_stalled", "TICK_STALLED", f"{why}. {tail}", "error", rows=self.loop.rows, outputOff=act)
+        if act:
+            self.safety.output_off(f"1초 처리 멈춤({why})", "TICK_STALLED")
 
     def thread_died(self, name: str, exc: Optional[BaseException]) -> None:
-        """처리하지 않은 스레드 예외(W-27 C — watchdog.install_excepthooks). tick·safety-* 이면 ALL STOP."""
+        """처리하지 않은 스레드 예외(W-27 C — watchdog.install_excepthooks). tick·safety-* 이고 출력이 켜져 있으면 공정 출력 끄기
+        (W-30 B — 예전 ALL STOP). 출력이 없으면 error 사건·로그만."""
         f, ln = exc_where(exc) if exc is not None else ("", 0)
-        stop = name in STOP_THREADS or name.startswith("safety-")
+        ctrl = name in STOP_THREADS or name.startswith("safety-")
+        act = ctrl and self.outputs_on()                                  # W-30 B — 출력이 켜져 있을 때만 공정 출력 끄기
+        tail = "" if not ctrl else (". 공정 출력 끄기" if act else ". 켜진 출력이 없어 끄지 않음")
         self._sysev("thread_died", "THREAD_DIED",
-                    f"스레드 {name} 가 처리하지 않은 예외로 끝남 {type(exc).__name__}: {exc} ({f}:{ln})"
-                    + (" — ALL STOP" if stop else ""), "error", thread=name, file=f, line=ln)
-        if stop:
-            if name == "tick":
-                self.watchdog._fired = True                               # 감시가 같은 일로 한 번 더 하지 않게
-            self.safety.all_stop()
+                    f"스레드 {name} 가 처리하지 않은 예외로 끝남 {type(exc).__name__}: {exc} ({f}:{ln}){tail}", "error",
+                    thread=name, file=f, line=ln, outputOff=act)
+        if ctrl and name == "tick":
+            self.watchdog._fired = True                                   # 감시가 같은 일로 한 번 더 하지 않게
+        if act:
+            self.safety.output_off(f"스레드 {name} 가 오류로 멈춤", "THREAD_DIED")
 
     def _config_applied(self, keys) -> None:
         recheck = getattr(self.process, "recheck_loaded", None)
@@ -556,7 +564,8 @@ class ChkSystem:
         if self.recorder is not None:
             kind = getattr(e, "kind", "?")
             reason = getattr(e, "reason", None)
-            self.recorder.put_event(iso_local(self.clock.wall()), "warn" if reason else "info", (reason or kind).upper(),
+            level = getattr(e, "level", None) or ("warn" if reason else "info")
+            self.recorder.put_event(iso_local(self.clock.wall()), level, (reason or kind).upper(),
                                     getattr(e, "device", type(e).__name__), getattr(e, "detail", ""))
         self._hub(e)
 

@@ -1,11 +1,11 @@
 """W-27 B·C — 1초 처리 감시와 처리하지 않은 예외.
 
 B TickWatchdog(스레드 tick-watch): 1초 기록 한 줄이 TICK_STALL_ALL_STOP_SEC 동안 닫히지 않거나(TickLoop.last_row_mono)
-  1초 처리 스레드(tick)가 죽으면 ChkSystem.tick_stalled → 안전 규칙 상태와 관계없이 ALL STOP 한 번 + error 사건·로그.
+  1초 처리 스레드(tick)가 죽으면 ChkSystem.tick_stalled → 안전 규칙 상태와 관계없이 출력이 켜져 있으면 공정 출력 끄기 한 번(W-30), 늘 error 사건·로그.
   루프가 돌지 않는 동안(TickLoop.active 거짓 — 시작 전·정상 끝)은 보지 않는다. 다시 행이 닫히면 풀린다(다음 멈춤에 또 한 번).
   1초마다 깨어 본다(가상 시계에서도 같은 길 — 시험이 멈춤을 가상 시간으로 흉내 낸다).
 C install_excepthooks(system, log): threading.excepthook·sys.excepthook — traceback 을 로그 파일(log.error exc_info)과
-  사건(THREAD_DIED)에 남기고, 죽은 스레드가 1초 처리(tick)·정지 순서(safety-*)면 ALL STOP(ChkSystem.thread_died).
+  사건(THREAD_DIED)에 남기고, 죽은 스레드가 1초 처리(tick)·정지 순서(safety-*)고 출력이 켜져 있으면 공정 출력 끄기(ChkSystem.thread_died, W-30).
 """
 from __future__ import annotations
 
@@ -67,7 +67,7 @@ class TickWatchdog:
 
 
 def install_excepthooks(system, log: logging.Logger):
-    """앱 시작 때 — 스레드·주 스레드의 처리하지 않은 예외를 로그·사건으로, tick·safety-* 이면 ALL STOP.
+    """앱 시작 때 — 스레드·주 스레드의 처리하지 않은 예외를 로그·사건으로, tick·safety-* 이고 출력이 켜져 있으면 공정 출력 끄기(W-30).
     돌려주는 함수를 부르면 전에 있던 처리기로 되돌린다(app 정리 — 같은 프로세스의 시험이 물려받지 않게)."""
     prev = (threading.excepthook, sys.excepthook)
 

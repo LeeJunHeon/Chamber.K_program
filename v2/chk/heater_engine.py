@@ -90,7 +90,7 @@ class HeaterPort:
         self.plc.heater_set_reg("heater_ramp_rate", int(counts))
 
     def run(self, on: bool) -> None:
-        self.plc.heater_run(bool(on))
+        self.plc.heater_run(bool(on), by="heater")
 
     def mv_limit(self, v: int) -> None:
         self.plc.heater_set_reg("heater_mv_limit", int(v))

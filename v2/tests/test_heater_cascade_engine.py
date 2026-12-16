@@ -217,10 +217,10 @@ class FakePlc:
     def heater_set_reg(self, name, raw, on_done=None, urgent=False):
         self.calls.append((name, raw))
 
-    def heater_run(self, on, on_done=None):
+    def heater_run(self, on, on_done=None, by=None):      # by = 누가 썼는지(W-30 D)
         self.calls.append(("run", on))
 
-    def heater_set_pv_sel(self, on, on_done=None, urgent=False):
+    def heater_set_pv_sel(self, on, on_done=None, urgent=False, by=None):
         self.calls.append(("sel", on))
 
 

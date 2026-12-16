@@ -11,9 +11,9 @@ from v2.chk import params as P
 from v2.chk import safety_rules as SR
 from v2.chk import web_schema as W
 
-PINNED = (28, "f092ed1b9e5d7fe323d2c1f2148fc0f13e3512a495b3078ac47ea63220862965")   # W-29: RECORDER_RECOVER_SEC·RECORDER_FAILED·RECORDER_RECOVERED
+PINNED = (29, "2652c8ae4d8c1c61c83ecfb47544f2d0192ddce1b155e76ff03b23b672b1a748")   # W-30: outputOffSequence·AUTO_OUTPUT_OFF·PLC 명령 없는 변화·PLC_CMD_ATTRIB_SEC·PLC_CHANGE_GROUP_SEC
 TOP = ["version", "hash", "paramSchemaHash", "configVersion", "overriddenKeys", "params", "crossRules", "dropped", "commands", "preconditions",
-       "reasons", "plcButtons", "recipe", "blocks", "manual", "devParams", "adjust", "stopSequence", "allStopSequence", "states", "events",
+       "reasons", "plcButtons", "recipe", "blocks", "manual", "devParams", "adjust", "stopSequence", "allStopSequence", "outputOffSequence", "states", "events",
        "eventKinds", "eventSources", "paramGroups", "snapshot"]
 
 
@@ -47,6 +47,10 @@ def test_bundle_shape_and_values():
     ss = b["stopSequence"]
     assert ss["stopFixed"] is True and "configKey" not in ss and ss["endStopMustKeep"] == [4, 5, 6, 7, 8, 13]
     assert "자동 끝 정지" in ss["autoEndStop"] and b["allStopSequence"]["fixed"]
+    # W-30: 프로그램이 스스로 끄는 공정 출력 끄기 — 펌프·밸브 단계(PLC_OUTPUTS_OFF) 없음
+    oo = b["outputOffSequence"]
+    assert oo["fixed"] and [s["no"] for s in oo["steps"]] == [s.no for s in SR.OUTPUT_OFF_SEQUENCE]
+    assert "PLC_OUTPUTS_OFF" not in {s["act"] for s in oo["steps"]}
     assert "STOP_SEQUENCE_ORDER" not in by
     codes = {r["code"]: r for r in b["reasons"]}
     assert {"AUTO_END_STOP", "HEATER_HANDOVER", "OUTPUTS_CLEANUP", "CLEANUP_RUNNING"} <= set(codes)
