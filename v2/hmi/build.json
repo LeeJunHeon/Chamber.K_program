@@ -1,28 +1,28 @@
 {
  "what": "챔버K v2 노트북 로컬 화면(vanam-process hmi/ — W-7)",
  "vanamProcess": {
-  "commit": "6cb09f0edf3f80adb63e6f9e06a039f15f733cd8",
+  "commit": "311830c53e3c348c51661ebc3e37f5437596d365",
   "branch": "chk2-web",
   "clean": true
  },
- "builtAt": "2026-12-15T11:13:12.577Z",
+ "builtAt": "2026-12-16T06:45:43.637Z",
  "esbuild": "0.28.2",
  "tailwindcss": "4.3.3",
  "files": [
   {
-   "path": "assets/app-044C306A.css",
-   "bytes": 37894,
-   "sha256": "044c306ae4139df24b77b5bec1fe042508f5aaf2bd389e73e0359648d1adbc2f"
+   "path": "assets/app-C6D17BF7.css",
+   "bytes": 37921,
+   "sha256": "c6d17bf722332bcfd7e58d497c31e315b329b097b1b49f0aea4e86e8cf6c215d"
   },
   {
-   "path": "assets/app-TMJO5IWJ.js",
-   "bytes": 624574,
-   "sha256": "d1e9dcee45c83df8f92a5a0924de47293037afe6d01ba72b1739ef5080daed11"
+   "path": "assets/app-UAQ2TITE.js",
+   "bytes": 625802,
+   "sha256": "923edc2edfca1c7b20299791c0f0c73b8105187d31f5801a731c640a5ef4172c"
   },
   {
    "path": "index.html",
    "bytes": 351,
-   "sha256": "4475f6ce5339b1241511c66183fbbfcc5922a0317ae4be5550298274218e0a9a"
+   "sha256": "54f86b0d27fa3c9119a37e8465d57b34ab6370332dbc1ca218b3c49991515e1d"
   }
  ]
 }
