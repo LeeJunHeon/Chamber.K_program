@@ -1842,3 +1842,21 @@ def test_g34_recipe_start_checks_the_recipe_seen_on_screen(tmp_path, loaded, arg
     if not ok:
         assert res.reason == "RECIPE_STALE" and res.detail
         assert not r.ev("run_start") and r.rig.process.state == "LOADED"
+
+
+# ───────────────────────── ALL STOP 의 Filament 끄기(H 표를 만들다 찾은 것) ─────────────────────────
+@pytest.mark.parametrize("how", ["process", "manual"])
+@pytest.mark.parametrize("dev,kind", [("plc", "disconnect"), ("mfc", "disconnect")])
+def test_all_stop_turns_filament_off_even_when_another_step_fails(tmp_path, how, dev, kind):
+    """ALL STOP 의 Filament 끄기만 '앞 단계가 실패하면 건너뜀'이라, PLC·MFC 가 끊긴 때 누르면 켜진 채 남았다."""
+    r = R(tmp_path, dict(FAST, IG_ENABLED=True))
+    if how == "process":
+        _start_blocks(r, [_blk("base_wait", target_torr=1e-9), _blk("wait", sec=5)])
+    else:
+        r.on(3, r.cmd("IG_FILAMENT", {"on": True}))
+    lit = {}
+    r.on(29, lambda: (lit.update(v=r.rig.sims["ig"].filament), _fault(r, dev, kind, 40)))
+    r.on(31, r.cmd("ALL_STOP"))
+    r.run(150)
+    assert lit["v"] is True
+    assert r.rig.sims["ig"].filament is False

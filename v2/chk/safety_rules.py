@@ -364,7 +364,7 @@ ALL_STOP_SEQUENCE: tuple = (
                                                  "dc_emergency_off)", nowait=True),
     SeqStep(5, Act("GAS_FLOW_OFF"), "STOP_FLOW_OFF_TIMEOUT_SEC", True, "", "MFC 유량 OFF"),
     SeqStep(6, Act("GAS_EXHAUST"), "STOP_EXHAUST_WAIT_SEC", True, "공정 진행 중이었으면", "MFC 밸브 열기(v1 공정 정지 순서)"),
-    SeqStep(7, Act("IG_FILAMENT_OFF"), "", False, "필라멘트 켜져 있으면", "이온 게이지 필라멘트 OFF"),
+    SeqStep(7, Act("IG_FILAMENT_OFF"), "", True, "필라멘트 켜져 있으면", "이온 게이지 필라멘트 OFF"),   # W-30 보완 H — 앞 단계가 실패해도
     SeqStep(8, Act("RFP_SAFE_OFF"), "", True, "", "공정 여부와 상관없이 RF Pulse 를 바로 끈다(v1 맨 끝 rfpulse_stop)"),
     SeqStep(9, Act("AWAIT", {"no": 4}), "", True, "", "DC OFF 결과"),
 )

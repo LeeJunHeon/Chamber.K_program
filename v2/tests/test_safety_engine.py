@@ -356,8 +356,9 @@ def test_all_stop_exception_skips_only_optional():
     h.s.all_stop()
     h.settle()
     kinds = [k for k, _ in h.calls]
-    assert kinds == ["DC_SAFE_OFF", "GAS_FLOW_OFF", "GAS_EXHAUST", "RFP_SAFE_OFF"]
-    assert dict((n, st) for n, _, st in h.e.seq_results["all_stop"])[7] == "skipped"     # 필라멘트(필수 아님)
+    # W-30 보완 H — Filament 끄기도 필수로 바꿈(예전 기대값: 건너뜀). PLC·MFC 가 끊긴 때의 ALL STOP 뒤 Filament 가 켜진 채 남았다
+    assert kinds == ["DC_SAFE_OFF", "GAS_FLOW_OFF", "GAS_EXHAUST", "IG_FILAMENT_OFF", "RFP_SAFE_OFF"]
+    assert dict((n, st) for n, _, st in h.e.seq_results["all_stop"])[7] == "ok"
 
 
 # ───────── 거부 검사·잠금 ─────────
