@@ -607,6 +607,7 @@ def test_c15_ladder_clamp_is_command_and_run_not_reasserted():
     rig = Rig()
     d, sim = rig.d, rig.sim
     from v2.chk import devices as D
+    rig.cfg["HEATER_MV_LIMIT"] = D.HEATER_DAC_PHYS_MAX + 200              # 지령은 운전 상한도 넘지 않는다(F30) — 래더 클램프만 보게 올려 둔다
     d.heater_set_reg("heater_mv_limit", D.HEATER_DAC_PHYS_MAX + 200)      # 래더가 상한으로 자른다 — 그 값이 지령
     sim.coils[A["heater_run"]] = True
     d.heater_set_pv_sel(True)
