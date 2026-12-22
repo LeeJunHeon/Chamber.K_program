@@ -126,8 +126,10 @@
                 버전 30(W-30 보완): 끄기 보장 2차 — 새 설정 ALL_STOP_RESEND_SEC(펌프·MV 를 다시 끄는 시간),
                 state.offPending [{name, label, process, sinceS}](끄기를 냈는데 꺼짐을 확인하지 못한 PLC 출력),
                 state.run.paused.opening(재개를 눌러 셔터가 열리기를 기다리는 중), PROCESS_ADJUST process.main_remaining 의 no(수정한
-                블록 번호 — 지금 블록과 다르면 ADJUST_STALE), run_end summary shutterClosedSec(증착 중 셔터가 닫혀 있던 초).
-                사유 거부 OUTPUT_OFF_UNCONFIRMED·ADJUST_STALE, 중단 DC_START_FAILED·HEATER_RUN_WRITE_FAILED, 기록 OUTPUT_OFF_PENDING·
+                블록 번호 — 지금 블록과 다르면 ADJUST_STALE), run_end summary shutterClosedSec(증착 중 셔터가 닫혀 있던 초),
+                state.recipe.id·updatedAt(적재한 웹 레시피), RECIPE_START 의 name·updatedAt(확인창에서 본 레시피 — 지금 적재한 것과
+                다르면 RECIPE_STALE). 정지 명령은 앞 명령을 기다리지 않고, 그보다 먼저 온 시작은 START_CANCELLED.
+                사유 거부 OUTPUT_OFF_UNCONFIRMED·ADJUST_STALE·RECIPE_STALE·START_CANCELLED, 중단 DC_START_FAILED·HEATER_RUN_WRITE_FAILED, 기록 OUTPUT_OFF_PENDING·
                 OUTPUT_OFF_APPLIED·OUTPUT_OFF_EXPIRED·MFC_OFF_PENDING·HEATER_GAS_CANCELLED·HEATER_REG_MISMATCH·
                 RESUME_SHUTTER_NOT_OPEN·PAUSE_SHUTTER_NOT_CLOSED·SHUTTER_CLOSED_IN_MAIN·COMMAND_WRITE_FAILED·CLOCK_CHANGED·
                 NAS_COPY_FAILED·NAS_COPY_RECOVERED·CONFIG_FALLBACK.

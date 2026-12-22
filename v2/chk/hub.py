@@ -250,8 +250,9 @@ class MessageHub:
             blk = {"no": int(no), "total": int(total), "type": f.get("proc.block_type"), "label": f.get("proc.block_label"),
                    "remainS": f.get("proc.remain_s")}
         rows = getattr(p, "rows", None) or []
-        recipe = ({"name": p.recipe_name, "rows": len(rows), "row": f.get("proc.row"), "listActive": bool(p.list_active)}
-                  if rows else None)
+        origin = getattr(p, "recipe_origin", None) or {}      # 적재한 웹 레시피의 id·수정 시각 — 시작 확인창이 이 값을 돌려보낸다(G34)
+        recipe = ({"name": p.recipe_name, "rows": len(rows), "row": f.get("proc.row"), "listActive": bool(p.list_active),
+                   "id": origin.get("id"), "updatedAt": origin.get("updatedAt")} if rows else None)
         rr = h.recipe
         hr = ({"name": rr.name, "state": rr.state, "step": rr.idx + 1, "steps": len(rr.steps), "held": bool(rr.held)}
               if h.recipe_running else None)

@@ -1,6 +1,6 @@
 """웹 상시 연결(uplink, 사용자 지시 5-7 · 결정 8 2026-10-20) — 계약(경로·헤더·JSON·응답 코드·명령·보관함)은 v2.common.messages 독스트링.
 
-스레드 셋(데몬, 실제 시간 — 시스템 시계는 envelope 시각·명령 만료 판정에만):
+스레드 넷(데몬, 실제 시간 — 시스템 시계는 envelope 시각·명령 만료 판정에만):
   uplink-in   MessageHub 소비자. state 는 최신 하나만(+ snapshot_summary 계산 — 공정 중 구간만), hello 는 건너뜀(연결마다 새로 만든다),
               나머지는 받자마자 보관함(Spool)에 — HIGH 면 uplink-out 을 깨운다(직전 POST 성공·200 ms 지남이면 바로 POST). 느린 소비자로 끊기면 마지막 seq 로 다시 붙어 링 버퍼에서 이어 받는다
               (링 버퍼보다 많이 놓쳤으면 UPLINK_GAP).
@@ -8,6 +8,8 @@
               acked id 만 보관함에서 지운다. 응답 commands 는 SSE 와 같게 처리. needWebSchema 면 webSchema 를 실은 hello 를 한 번 더.
   uplink-sse  GET {URL}/stream — 명령 받기(주 경로). 끊기면 다시 붙는다. 붙을 때와 'event: recipes'(웹이 레시피를 저장·지움)를 받을 때
               웹 레시피 사본을 새로 받는다 — GET {URL}/recipes?equipment= (장비 토큰, 자기 스레드 uplink-recipes, W-22 F → recipe_copy).
+  uplink-cmd  받은 명령을 온 차례대로 실행한다. 정지 명령(commands.STOP_KINDS)만은 줄을 서지 않고 받은 스레드가 바로 실행한다 —
+              앞 명령(공정 시작의 타겟 읽기 최대 3 s)을 기다리지 않게(W-30 보완 G31). 정지보다 먼저 받은 시작은 core 가 취소한다.
 tick·worker·로컬 서버를 막지 않는다 — 허브는 put_nowait, 보관함·명령 기억은 상한, 네트워크는 자기 스레드·시간 제한 UPLINK_TIMEOUT_SEC.
 끊겨도 공정·안전은 그대로(기록·화면에만 — UPLINK_DOWN·state.uplink).
 UPLINK_URL·UPLINK_TOKEN 은 로그·메시지에 쓰지 않는다(주소는 호스트만).
@@ -20,6 +22,7 @@ import heapq
 import http.client
 import json
 import math
+import queue
 import random
 import ssl
 import threading
@@ -31,6 +34,7 @@ from urllib.parse import urlencode, urlsplit
 from v2.common.commands import Source
 from v2.common.messages import dumps_json
 from v2.common.snapshot_bus import iso_local
+from v2.chk import commands as C
 from v2.chk.core import CmdResult
 from v2.chk.hub import CLOSED, SUB_QUEUE, utc_iso
 
@@ -39,6 +43,7 @@ UPLINK_BATCH_BYTES = 512 * 1024        # 한 POST 본문 최대 바이트(대략
 AUTH_RETRY_S = 60.0                    # 401
 CONFLICT_RETRY_S = 10.0                # 409
 BACKOFF_MAX_S = 30.0                   # 그 밖 오류: 1→2→4…→30 s
+LINK_RETRY_MAX_S = 5.0                 # 웹에 닿지 않는 동안(끊김·시간 초과)은 이보다 뜸하게 두지 않는다 — 끊긴 사이 웹에서 누른 정지(30 s 유효)가 닿게
 GROW_AFTER_413_S = 60.0                # 413 로 줄인 묶음 크기를 다시 늘리기까지
 SSE_IDLE_S = 45.0                      # 웹 keep-alive 15 s — 세 번 못 받으면 끊고 다시
 CMD_KEEP = 2000                        # 기억하는 명령 id(같은 id 는 한 번만 실행)
@@ -66,6 +71,12 @@ def retry_delay(code: Optional[int], fails: int, rnd: Callable[[], float] = rand
         return CONFLICT_RETRY_S
     base = min(BACKOFF_MAX_S, 2.0 ** max(0, fails - 1))
     return min(BACKOFF_MAX_S, base * (0.8 + 0.4 * rnd()))
+
+
+def reconnect_delay(code: Optional[int], fails: int) -> float:
+    """보내기·명령 받기 스레드가 실제로 기다리는 초 — 웹의 답이 없는 실패(code None)는 LINK_RETRY_MAX_S 까지만 늘린다."""
+    d = retry_delay(code, fails)
+    return min(d, LINK_RETRY_MAX_S) if code is None else d
 
 
 def parse_iso(s: Any) -> Optional[float]:
@@ -435,8 +446,11 @@ class Uplink:
         self._warned: set = set()
         self.posts = 0
         # 명령
-        self._cmd_lock = threading.Lock()
+        self._cmd_lock = threading.Lock()                  # 같은 id 인지 보고 적는 동안만 — 실행은 잠금 밖에서
         self.done_cmds: "collections.OrderedDict[str, dict]" = collections.OrderedDict()
+        self._cmd_running: set = set()                     # 줄 서 있거나 실행 중인 id
+        self._cmd_q: "queue.SimpleQueue" = queue.SimpleQueue()
+        self._cmd_thread: Optional[threading.Thread] = None
         self.dup_cmds = 0
         # 웹 레시피 사본(W-22 F)
         self._rc_lock = threading.Lock()
@@ -463,15 +477,18 @@ class Uplink:
             self._note("info", "UPLINK_SPOOL_LOADED", f"지난 실행이 남긴 웹 미전송 메시지 {self.spool.loaded}개 — 이어서 올림",
                        count=self.spool.loaded)
         sub = self.hub.subscribe(None, maxsize=self.sub_queue, name="uplink")   # 시작 전에 붙어 첫 메시지부터
-        for target, name in ((lambda: self._consume(sub), "uplink-in"), (self._send_loop, "uplink-out"),
-                             (self._sse_loop, "uplink-sse")):
+        for target, name in ((self._cmd_loop, "uplink-cmd"), (lambda: self._consume(sub), "uplink-in"),
+                             (self._send_loop, "uplink-out"), (self._sse_loop, "uplink-sse")):
             t = threading.Thread(target=target, name=name, daemon=True)
+            if name == "uplink-cmd":
+                self._cmd_thread = t
             t.start()
             self._threads.append(t)
 
     def stop(self, timeout: float = 5.0) -> None:
         self._stop.set()
         self._wake.set()
+        self._cmd_q.put(None)
         sk = self._sse_sock
         if sk is not None:
             try:
@@ -793,7 +810,7 @@ class Uplink:
             self._warn_once("post:409", "UPLINK_CONFLICT",
                             f"웹이 이 실행을 받지 않음(409 — 같은 장비 ID 의 다른 실행이 연결 중, {self.where}) — 10 s 마다 다시")
         self._check_down(now)
-        return retry_delay(e.status, self.fails)
+        return reconnect_delay(e.status, self.fails)
 
     def _check_down(self, now: float) -> None:
         if (self.fail_since is not None and not self.down_reported
@@ -804,20 +821,47 @@ class Uplink:
 
     # ── 명령(uplink-sse·POST 응답) ──
     def handle_command(self, cmd: dict, via: str = "sse") -> Optional[dict]:
-        """같은 id 는 한 번만 실행 — 다시 오면 같은 cmd_result 를 다시 보낸다. 만료 → COMMAND_EXPIRED. 돌려주는 값 = cmd_result data."""
+        """받은 명령 하나 — 같은 id 는 한 번만 실행한다(끝난 것이 다시 오면 같은 cmd_result 를 다시 보내고, 아직 실행 중이면 그 결과를 기다린다).
+        정지 명령은 여기서 바로, 나머지는 uplink-cmd 가 온 차례대로 실행한다. 돌려주는 값 = 여기서 끝난 명령의 cmd_result data."""
         cid = cmd.get("id")
         if not isinstance(cid, str) or not cid:
             self._note("warn", "UPLINK_BAD_COMMAND", f"id 없는 웹 명령을 버림({via})")
             return None
         with self._cmd_lock:
             prev = self.done_cmds.get(cid)
-            if prev is not None:
+            dup = prev is not None or cid in self._cmd_running
+            if dup:
                 self.dup_cmds += 1
+            else:
+                self._cmd_running.add(cid)
+        if dup:
+            if prev is not None:
                 self.hub.publish("cmd_result", dict(prev))
-                return prev
-            kind, args = cmd.get("kind"), cmd.get("args", {})
-            by = str(cmd.get("requestedBy") or "web")
-            exp = parse_iso(cmd.get("expiresAt"))
+            return prev
+        mark = self.sys.core.stop_mark()                        # 받은 때 — 줄을 서는 동안 온 정지가 이 시작을 취소하게
+        t = self._cmd_thread
+        if cmd.get("kind") in C.STOP_KINDS or t is None or not t.is_alive():
+            return self._run_command(cid, cmd, mark)
+        self._cmd_q.put((cid, cmd, mark))
+        return None
+
+    def _cmd_loop(self) -> None:
+        while True:
+            job = self._cmd_q.get()
+            if job is None or self._stop.is_set():
+                return
+            try:
+                self._run_command(*job)
+            except Exception as e:                              # 결과를 보내지 못함 — 다음 명령은 계속 받는다
+                self._note("warn", "UPLINK_BAD_COMMAND", f"웹 명령 처리 실패: {type(e).__name__}")
+
+    def _run_command(self, cid: str, cmd: dict, mark: Dict[str, int]) -> dict:
+        """만료(실행하는 때 기준) → COMMAND_EXPIRED, 아니면 core 로. 결과를 id 로 기억한다."""
+        kind, args = cmd.get("kind"), cmd.get("args", {})
+        by = str(cmd.get("requestedBy") or "web")
+        exp = parse_iso(cmd.get("expiresAt"))
+        data = {"cmdId": cid, "kind": str(kind), "status": "rejected", "reasonCode": "INTERNAL_ERROR"}    # 예상 밖 예외여도 다시 실행하지 않게
+        try:
             if not isinstance(kind, str) or not isinstance(args, dict) or exp is None:
                 res = CmdResult(False, "BAD_ARGS", "kind 는 문자열, args 는 객체, expiresAt 은 ISO 시각")
                 self.hub.cmd_result(cid, str(kind), res, Source.WEB, by)
@@ -825,12 +869,16 @@ class Uplink:
                 res = CmdResult(False, "COMMAND_EXPIRED")
                 self.hub.cmd_result(cid, kind, res, Source.WEB, by)
             else:
-                res = self.sys.core.command(kind, args, source=Source.WEB, cid=cid, by=by)   # cmd_result 는 core 가
+                res = self.sys.core.command(kind, args, source=Source.WEB, cid=cid, by=by, mark=mark,
+                                            asked=parse_iso(cmd.get("requestedAt")))      # cmd_result 는 core 가
             data = self.hub.cmd_result_data(cid, str(kind), res, Source.WEB, by)
-            self.done_cmds[cid] = data
-            while len(self.done_cmds) > CMD_KEEP:
-                self.done_cmds.popitem(last=False)
             return data
+        finally:
+            with self._cmd_lock:
+                self._cmd_running.discard(cid)
+                self.done_cmds[cid] = data
+                while len(self.done_cmds) > CMD_KEEP:
+                    self.done_cmds.popitem(last=False)
 
     def _sse_loop(self) -> None:
         while not self._stop.is_set():
@@ -849,7 +897,7 @@ class Uplink:
                 self._warn_once("sse:401", "UPLINK_AUTH_FAILED", f"웹이 장비 토큰을 거부(401, 명령 받기, {self.where}) — 60 s 마다 다시")
             elif code == 409:
                 self._warn_once("sse:409", "UPLINK_CONFLICT", f"웹이 이 실행을 받지 않음(409, 명령 받기, {self.where}) — 10 s 마다 다시")
-            self._stop.wait(retry_delay(code, self.sse_fails))
+            self._stop.wait(reconnect_delay(code, self.sse_fails))
 
     def _sse_once(self) -> Optional[int]:
         c = self._conn(float(self.cfg["UPLINK_TIMEOUT_SEC"]))

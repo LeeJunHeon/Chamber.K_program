@@ -7,6 +7,7 @@
 
 시험 이름의 a1·b3·c10 … 은 요청 항목 번호(A 1~2, B 3~9, C 10~17, D 18~20, E 21~26, F 27~30, G 31~34).
 """
+import contextlib
 import threading
 
 import pytest
@@ -1547,3 +1548,297 @@ def test_f30_start_with_previous_config_is_reported(tmp_path):
         assert len(ev) == 1 and ev[0]["level"] == "warn" and "버전 1" in ev[0]["message"], ev
     finally:
         app.shutdown()
+
+
+# ───────────────────────── G31. 정지 명령은 앞 명령을 기다리지 않고, 먼저 누른 시작을 이긴다 ─────────────────────────
+class SlowTargets:
+    """재고관리 읽기가 오래 걸림 — 공정 시작 명령이 그동안 기다린다(실제 시간)."""
+
+    def __init__(self, sec):
+        self.sec, self.calls, self.entered = sec, 0, threading.Event()
+
+    def refresh_wait(self, timeout_s):
+        import time
+        self.calls += 1
+        self.entered.set()
+        time.sleep(self.sec)
+        return True
+
+
+@contextlib.contextmanager
+def _web_app(tmp_path):
+    """가짜 웹(127.0.0.1)에 붙은 실행 프로그램(sim, 실제 시간)."""
+    from v2.tests.fake_web import FakeWeb
+    from v2.tests.test_uplink import _start
+    web = FakeWeb(keepalive_s=1.0).up()
+    app = _start(tmp_path, web)
+    try:
+        assert web.wait(lambda: web.sse_connects and web.states >= 2 and app.system.plc.last is not None, 10)
+        yield web, app
+        assert web.wait(lambda: app.system.safety.engine.stopping is None, 15)     # 정지 순서 스레드가 끝난 뒤 내린다
+    finally:
+        app.shutdown()
+        web.down()
+
+
+def _wcmd(cid, kind, args=None, ago=0.0, exp=30.0):
+    from v2.tests.test_uplink import _cmd, _iso
+    return dict(_cmd(cid, kind, args, exp=exp), requestedAt=_iso(-ago))
+
+
+def _res(web, cid):
+    from v2.tests.test_uplink import _web_cmd_results
+    return _web_cmd_results(web, cid)
+
+
+WAIT_BLOCKS = {"blocks": [{"type": "wait", "params": {"sec": 60}}]}
+
+
+@pytest.mark.parametrize("stop", ["ALL_STOP", "PROCESS_STOP"])
+@pytest.mark.parametrize("via", ["sse", "post"])
+def test_g31_stop_does_not_wait_for_start_reading_targets(tmp_path, stop, via):
+    """시작이 타겟을 읽는 동안(최대 3 s) 온 정지 — 바로 실행되고, 기다리던 시작은 취소된다."""
+    import time
+    with _web_app(tmp_path) as (web, app):
+        slow = app.system.core.targets = SlowTargets(2.5)
+        web.push(_wcmd("g-start", "PROCESS_START", WAIT_BLOCKS))
+        assert slow.entered.wait(3)
+        t0 = time.monotonic()
+        if via == "sse":
+            web.push(_wcmd("g-stop", stop))
+        else:
+            web.post_commands = [_wcmd("g-stop", stop)]
+        assert web.wait(lambda: _res(web, "g-stop"), 6)
+        took = time.monotonic() - t0
+        assert web.wait(lambda: _res(web, "g-start"), 6)
+        assert took < 1.8, f"정지 결과까지 {took:.1f} s"
+        assert _res(web, "g-stop")[0]["status"] == "accepted"
+        r = _res(web, "g-start")[0]
+        assert (r["status"], r["reasonCode"]) == ("rejected", "START_CANCELLED")
+        time.sleep(1.2)
+        assert app.system.process.state == "IDLE" and not web.messages("run_start")
+
+
+def test_g31_same_id_runs_once_while_first_is_still_running(tmp_path):
+    """처리 중인 명령과 같은 id 가 다시 옴 — 다시 실행하지 않고, 보내기 스레드도 막지 않는다."""
+    import time
+    with _web_app(tmp_path) as (web, app):
+        slow = app.system.core.targets = SlowTargets(2.5)
+        c = _wcmd("g-one", "PROCESS_START", WAIT_BLOCKS)
+        web.push(c)
+        assert slow.entered.wait(3)
+        web.post_commands = [c]
+        assert web.wait(lambda: not web.post_commands, 3)
+        s0 = web.states
+        time.sleep(1.3)
+        assert web.states > s0, "명령을 기다리느라 state 를 보내지 못함"
+        assert web.wait(lambda: _res(web, "g-one"), 6)
+        time.sleep(0.5)
+        assert slow.calls == 1 and len(_res(web, "g-one")) == 1 and app.uplink.dup_cmds == 1
+        assert _res(web, "g-one")[0]["status"] == "accepted" and len(web.messages("run_start")) == 1
+        web.push(c)                                              # 끝난 명령이 다시 오면 같은 결과를 다시 보낸다
+        assert web.wait(lambda: len(_res(web, "g-one")) == 2, 5)
+        assert slow.calls == 1 and _res(web, "g-one")[0] == _res(web, "g-one")[1]
+
+
+@pytest.mark.parametrize("status,longest", [(None, 5.0), (502, 30.0)])
+def test_g31_unreachable_web_is_retried_within_five_seconds(tmp_path, status, longest):
+    """웹에 닿지 않는 동안은 5 s 안에 다시 붙어 본다 — 끊긴 사이 웹에서 누른 정지(30 s 유효)가 돌아온 뒤 만료 전에 닿게.
+    웹이 오류로 답한 것(502 등)은 지금처럼 30 s 까지 늘린다. 보내기(POST)와 명령 받기(SSE) 둘 다."""
+    from v2.chk.uplink import HttpError
+    with _web_app(tmp_path) as (web, app):
+        up = app.uplink
+        waits = [up._failed(HttpError(status, "끊김")) for _ in range(12)]
+        assert max(waits) <= longest and max(waits) > 0.75 * longest, waits
+        got = []
+
+        class Stop:                                              # 명령 받기 스레드의 기다림을 적기만 한다
+            n = 0
+
+            def is_set(self):
+                self.n += 1
+                return self.n > 40
+
+            def wait(self, t):
+                got.append(t)
+
+        class Once(type(up)):
+            def _sse_once(self):
+                if status is None:
+                    raise OSError("끊김")
+                return status
+        o = Once.__new__(Once)
+        o.__dict__.update(up.__dict__)
+        o._stop, o.sse_fails = Stop(), 0
+        o._sse_loop()
+        assert len(got) >= 10 and max(got) <= longest and max(got) > 0.75 * longest, got
+
+
+def test_g31_stop_cancels_start_commands_waiting_in_line(tmp_path):
+    """시작 명령 뒤에 줄 선 히터 켜기 — 그 뒤에 온 ALL STOP 이 먼저 실행되면 히터도 켜지 않는다."""
+    import time
+    with _web_app(tmp_path) as (web, app):
+        plc = app.sims["plc"]
+        slow = app.system.core.targets = SlowTargets(1.5)
+        web.push(_wcmd("g-a", "PROCESS_START", WAIT_BLOCKS))
+        assert slow.entered.wait(3)
+        web.push(_wcmd("g-b", "HEATER_ON", {"value": 60.0}))
+        web.push(_wcmd("g-c", "PLC_BUTTON", {"target": "ion", "on": False}))      # 시작이 아닌 명령은 차례대로 실행
+        web.push(_wcmd("g-stop", "ALL_STOP"))
+        assert web.wait(lambda: all(_res(web, x) for x in ("g-a", "g-b", "g-c", "g-stop")), 8)
+        assert _res(web, "g-b")[0]["reasonCode"] == "START_CANCELLED"
+        assert _res(web, "g-c")[0]["status"] == "accepted"
+        time.sleep(1.5)
+        assert plc.coils[A["heater_run"]] is False
+        web.push(_wcmd("g-d", "PROCESS_START", WAIT_BLOCKS))                             # 정지 뒤에 누른 시작은 취소하지 않는다
+        assert web.wait(lambda: _res(web, "g-d"), 6)
+        assert _res(web, "g-d")[0]["reasonCode"] != "START_CANCELLED"
+
+
+def test_g31_start_pressed_before_stop_but_delivered_late_is_dropped(tmp_path):
+    """먼저 누른 시작이 통신에 밀려 정지보다 늦게 도착 — 웹에서 누른 시각으로 가려 실행하지 않는다."""
+    import time
+    with _web_app(tmp_path) as (web, app):
+        web.push(_wcmd("g-stop", "PROCESS_STOP"))
+        assert web.wait(lambda: _res(web, "g-stop"), 5)
+        web.push(_wcmd("g-late", "PROCESS_START", WAIT_BLOCKS, ago=5.0))
+        assert web.wait(lambda: _res(web, "g-late"), 5)
+        assert _res(web, "g-late")[0]["reasonCode"] == "START_CANCELLED"
+        time.sleep(0.3)
+        web.push(_wcmd("g-new", "PROCESS_START", WAIT_BLOCKS))
+        assert web.wait(lambda: _res(web, "g-new"), 5)
+        assert _res(web, "g-new")[0]["status"] == "accepted"
+
+
+class StopWhileWaiting:
+    """시작이 타겟을 읽는 동안 다른 화면이 정지를 누름(가상 시계)."""
+
+    def __init__(self, r, stop):
+        self.r, self.stop, self.res = r, stop, None
+
+    def refresh_wait(self, timeout_s):
+        self.res = self.r.rig.core.command(self.stop, {})
+        return True
+
+
+HEAT_BLOCKS = [{"type": "heater_ramp", "params": {"target_c": 60.0}}, {"type": "wait", "params": {"sec": 5}}]
+
+
+@pytest.mark.parametrize("stop,heater,cancelled", [("PROCESS_STOP", False, True), ("ALL_STOP", False, True),
+                                                      ("HEATER_STOP", True, True), ("HEATER_STOP", False, False)])
+@pytest.mark.parametrize("start", ["PROCESS_START", "RECIPE_START"])
+def test_g31_stop_during_start_wait_cancels_start(tmp_path, start, stop, heater, cancelled):
+    """시작이 타겟을 읽는 동안 다른 화면이 누른 정지 — 히터 정지는 히터를 쓰는 시작만 취소한다."""
+    r = R(tmp_path, dict(FAST))
+    got = {}
+    args = {"blocks": HEAT_BLOCKS} if heater else {"row": MAIN_ROW}
+    row = {"process_name": "H", "blocks": HEAT_BLOCKS} if heater else MAIN_ROW
+
+    def go():
+        got["t"] = r.rig.core.targets = StopWhileWaiting(r, stop)
+        got["r"] = r.rig.core.command(start, args if start == "PROCESS_START" else {})
+        r.rig.core.targets = None
+    if start == "RECIPE_START":
+        r.on(3, r.cmd("RECIPE_LOAD", {"name": "A", "rows": [row]}))
+    r.on(5, go)
+    r.run(28)
+    assert all(x is None or x.ok for x in r.results), r.results
+    assert got["t"].res.ok, got["t"].res
+    assert got["r"].ok is not cancelled, got["r"]
+    if cancelled:
+        assert got["r"].reason == "START_CANCELLED" and got["r"].detail
+    assert bool(r.ev("run_start")) is not cancelled
+
+
+def test_g31_commands_received_before_stop_are_cancelled_by_kind(tmp_path):
+    """받은 때(mark)와 실행하는 때 사이의 정지 — 시작 명령만 취소하고, 히터 레시피 정지는 히터 켜기만 취소한다."""
+    r = R(tmp_path, dict(FAST))
+    out = {}
+
+    def go():
+        c = r.rig.core
+        m = c.stop_mark()
+        out["stop"] = c.command("HEATER_RECIPE_STOP", {}).ok
+        out["heater"] = c.command("HEATER_ON", {"value": 60.0}, mark=m).reason
+        out["button"] = c.command("PLC_BUTTON", {"target": "ion", "on": True}, mark=m).ok
+        out["start"] = c.command("PROCESS_START", {"row": MAIN_ROW}, mark=m).ok      # 히터 레시피 정지는 공정과 무관
+    r.on(5, go)
+    r.run(28)
+    assert out == {"stop": True, "heater": "START_CANCELLED", "button": True, "start": True}
+
+
+@pytest.mark.parametrize("how", ["ALL_STOP", "output_off"])
+def test_g31_start_rejected_while_stop_sequence_runs(tmp_path, how):
+    """정지 순서가 도는 중에 온 시작 — 끄는 중인 출력을 다시 켜지 않게 거부한다."""
+    r = R(tmp_path, dict(FAST))
+    got = {}
+
+    def go():
+        if how == "ALL_STOP":
+            assert r.rig.core.command("ALL_STOP", {}).ok
+        else:
+            r.rig.safety.output_off("시험")
+        got["r"] = r.rig.core.command("PROCESS_START", {"row": MAIN_ROW})
+    r.on(5, go)
+    r.run(28)
+    assert (got["r"].ok, got["r"].reason) == (False, "STATE_NOT_ALLOWED"), got["r"]
+    assert "정지 순서" in got["r"].detail
+    assert not r.ev("run_start")
+
+
+@pytest.mark.parametrize("kind", ["PROCESS_START", "MANUAL_BLOCK", "HEATER_ON"])
+def test_g31_all_stop_while_start_is_being_carried_out(tmp_path, kind):
+    """ALL STOP 은 명령 잠금을 기다리지 않는다 — 시작을 처리하는 바로 그 순간에 겹쳐도 켜진 채 남지 않는다."""
+    import time
+    r = R(tmp_path, dict(FAST))
+    p, h, got = r.rig.process, r.rig.heater, {}
+    obj, name = (h, "_manual_go") if kind == "HEATER_ON" else (p, "_start_row")
+    real = getattr(obj, name)
+
+    def meanwhile(*a, **k):
+        setattr(obj, name, real)
+        got["stop"] = r.rig.core.command("ALL_STOP", {})
+        time.sleep(0.3)                                    # 정지 순서 스레드가 '공정 진행 중' 을 먼저 본다(아직 시작 전)
+        return real(*a, **k)
+    args = {"PROCESS_START": {"row": MAIN_ROW}, "HEATER_ON": {"value": 60.0},
+            "MANUAL_BLOCK": {"block": {"type": "gas_intro", "params": {"ar": True, "ar_flow": 20.0}}}}[kind]
+
+    def go():
+        setattr(obj, name, meanwhile)
+        got["r"] = r.rig.core.command(kind, args)
+    r.on(5, go)
+    r.run(60)
+    assert got["stop"].ok
+    assert (got["r"].ok, got["r"].reason) == (False, "START_CANCELLED"), got["r"]
+    assert p.state in ("IDLE", "LOADED") and not p.manual
+    assert not any(_coils(r, PROC_COILS).values()) and r.plc.coils[A["heater_run"]] is False
+    assert not any(r.rig.sims["mfc"].on)
+
+
+# ───────────────────────── G34. 확인창에서 본 레시피가 아니면 시작하지 않는다 ─────────────────────────
+@pytest.mark.parametrize("loaded,args,ok", [
+    ("T1", {}, True),
+    ("T1", {"name": "A", "updatedAt": "T1"}, True),
+    ("T1", {"name": "B", "updatedAt": "T1"}, False),
+    ("T1", {"name": "A", "updatedAt": "T0"}, False),
+    ("T1", {"name": "A", "updatedAt": ""}, False),
+    (None, {"name": "A", "updatedAt": ""}, True),
+    (None, {"name": "A", "updatedAt": "T1"}, False),
+])
+def test_g34_recipe_start_checks_the_recipe_seen_on_screen(tmp_path, loaded, args, ok):
+    r = R(tmp_path, dict(FAST))
+    load = {"name": "A", "rows": [MAIN_ROW]}
+    if loaded:
+        load.update(id="r-1", updatedAt=loaded)
+    seen = {}
+    r.on(3, r.cmd("RECIPE_LOAD", load))
+    r.on(5, lambda: seen.update(st=dict(r.rig.hub.last_state["data"]["recipe"])))
+    r.on(6, r.cmd("RECIPE_START", args))
+    r.run(28)
+    assert r.results[0].ok, r.results
+    assert seen["st"]["name"] == "A" and seen["st"]["updatedAt"] == loaded
+    res = r.results[-1]
+    assert res.ok is ok, res
+    if not ok:
+        assert res.reason == "RECIPE_STALE" and res.detail
+        assert not r.ev("run_start") and r.rig.process.state == "LOADED"

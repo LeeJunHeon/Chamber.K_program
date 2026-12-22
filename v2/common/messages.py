@@ -25,10 +25,16 @@
     409 이 실행을 받지 않음  → UPLINK_CONFLICT 경고(한 번) — 같은 장비 ID 의 다른 실행이 연결 중, 10 s 마다 다시
     413 너무 큼(ingest)     → 묶음을 반으로 나눠 바로 다시(메시지 하나도 413 이면 그 메시지를 버리고 UPLINK_TOO_LARGE 경고)
     그 밖 오류·시간 초과     → 1→2→4…→30 s 로 늘려 다시(±20 % 흔들림). 시간 제한 UPLINK_TIMEOUT_SEC
+                              웹에 닿지 않는 것(답 없음)은 5 s 까지만 늘린다 — 끊긴 사이 웹에서 누른 정지가 만료(30 s) 전에 닿게(W-30 보완)
     실패가 UPLINK_DOWN_SEC 넘게 이어지면 UPLINK_DOWN 경고, 다시 성공하면 UPLINK_UP(info). 끊겨도 공정·안전은 노트북에서 그대로.
 
 명령(Command) {"id", "kind", "args", "requestedBy", "requestedAt", "expiresAt"}
   - 같은 id 는 한 번만 실행 — 장비는 최근 id 와 결과를 기억해, 다시 오면(SSE·POST 응답 어느 쪽이든) 실행하지 않고 같은 cmd_result 를 다시 보낸다.
+    아직 실행 중인 명령이 다시 오면 결과는 한 번만 보낸다.
+  - 정지 명령(commands.STOP_KINDS)은 받자마자, 나머지는 온 차례대로 실행한다. 정지보다 먼저 받았거나 먼저 누른(requestedAt) 시작 명령은
+    실행하지 않고 rejected START_CANCELLED(W-30 보완).
+  - 웹은 장비가 끊긴 때의 PROCESS_STOP·ALL_STOP 도 받아 두었다가 30 s 안에 돌아온 실행에 보낸다(다시 켠 프로그램이어도). 그보다 먼저 누른
+    시작 명령은 보내지 않는다. 시작 명령(commands.START_KINDS)의 유효 시간은 10 s, 나머지는 30 s(챔버K, W-30 보완).
   - expiresAt(UTC ISO)이 장비 시계로 UPLINK_CLOCK_SKEW_SEC 보다 더 지났으면 실행하지 않고 cmd_result rejected COMMAND_EXPIRED.
   - 실행은 장비 명령 처리(ChkCore.command, 출처 web, by = requestedBy) — 결과 cmd_result(accepted/rejected)는 보관함에 들어가
     반드시 웹에 닿는다. CONFIG_APPLY·CONFIG_ROLLBACK 도 같은 길(결과는 config_ack 도).
@@ -114,7 +120,7 @@ MESSAGES: tuple = (
            "장비가 실제로 실행하는 것. 고쳐서 그대로 보낸다)} — 딜레이 행·정지 순서 중 없음, 5-16)} — 공정 행이 아니면 null"),
         _f("runId", "str", False, "진행 중 공정 id"),
         _f("step", "obj", False, "현재 블록(번호·총수·종류·이름·남은 초)"),
-        _f("recipe", "obj", False, "적재된 레시피(이름·행)"),
+        _f("recipe", "obj", False, "적재된 레시피 {name, rows(행 수), row, listActive, id·updatedAt(웹 레시피 id·웹 수정 시각 — 없으면 null)}"),
         _f("heaterRecipe", "obj", False, "히터 레시피 진행 {name, state(RAMPING·SOAKING), step(1부터), steps, "
            "held(일시정지 중 — HEATER_RECIPE_HOLD on=true 뒤 true, on=false 뒤 false)} — 돌고 있지 않으면 null"),
         _f("adjust", "list", False, "공정 중 수정 항목의 지금 값 — 공정 중(PROCESS_ADJUST 를 받는 상태)이면 blocks.ADJUST_ITEMS 마다 "

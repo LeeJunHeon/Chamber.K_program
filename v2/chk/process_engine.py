@@ -404,6 +404,14 @@ class ProcessEngine:
             return "MANUAL_ACTIVE"
         return None
 
+    def _stopping_reject(self) -> Optional[str]:
+        """정지 순서(ALL STOP·공정 출력 끄기 포함)가 도는 중이면 시작하지 않는다 — 끄는 중인 출력을 다시 켜지 않게(W-30 보완 G31)."""
+        eng = self.safety.engine if self.safety is not None else None
+        if eng is not None and eng.stopping is not None and not eng.stuck():
+            self.reject_detail = "정지 순서 중"
+            return "STATE_NOT_ALLOWED"
+        return None
+
     def load(self, name: str, rows: List[Dict[str, Any]], origin: Optional[Dict[str, Any]] = None) -> Optional[str]:
         with self._lock:
             self.reject_detail = ""
@@ -521,6 +529,8 @@ class ProcessEngine:
                 return "PROCESS_RUNNING"
             if self.cleaning:
                 return "CLEANUP_RUNNING"
+            if self._stopping_reject():
+                return "STATE_NOT_ALLOWED"
             if self.rows:
                 return "RECIPE_LOADED"
             self.reject_detail = ""
@@ -553,6 +563,8 @@ class ProcessEngine:
                 return "PROCESS_RUNNING"
             if self.cleaning:
                 return "CLEANUP_RUNNING"
+            if self._stopping_reject():
+                return "STATE_NOT_ALLOWED"
             if not self.rows:
                 return "RECIPE_NOT_LOADED"
             why = self._recheck_rows()                    # 적재 뒤 설정이 바뀌었으면 지금 설정으로 다시(W-27 F)

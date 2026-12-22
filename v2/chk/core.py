@@ -23,6 +23,10 @@
 - 컨트롤러 값(W-22 E): DEVICE_PARAMS_READ → MFC 드라이버 params_request(질의만 — bench 도 받는다, 공정 중이면 끝난 뒤 읽음).
   DEVICE_PARAM_WRITE(관리자 — 웹이 role 로) → 대기·적재 상태에서 공정·정지 순서·남은 출력 정리·수동 조작·히터 레시피·히터 가스가
   없을 때만, 범위는 dev_params.check_write, 앞 바꾸기를 확인하는 중이면 DEVICE_PARAM_BUSY. bench·노트북은 받지 않는다.
+- 정지와 시작(W-30 보완 G31): 먼저 온 시작이 실행되기 전에(타겟 읽기·줄 서기) 정지가 오면 그 시작은 START_CANCELLED 로 끝낸다 —
+  정지는 받자마자 표시(_note_stop)하고 시작은 받은 때의 표시(stop_mark)와 견준다. 웹에서 누른 시각(asked)이 정지보다 이른 시작이 통신에
+  밀려 늦게 와도 같다. ALL STOP 은 잠금을 기다리지 않으므로, 시작을 처리하는 사이에 겹치면 그 시작이 켠 것을 공정 출력 끄기로 다시 끈다.
+- RECIPE_START 에 name·updatedAt 이 있으면 지금 적재한 레시피와 견줘 다르면 RECIPE_STALE(W-30 보완 G34).
 - 조작의 쓰기 결과(W-30 보완 F27): 명령은 쓰기를 큐에 넣고 바로 끝난다(명령 스레드를 막지 않는다). PLC_BUTTON 켜기·BUZZ_STOP·
   HEATER_RESET·HEATER_SV·HEATER_ON·IG_FILAMENT 의 쓰기가 뒤에 실패하면 어떤 조작이었는지 on_write_failed 로 한 번 알린다
   (ChkSystem → 경고 사건 COMMAND_WRITE_FAILED). PLC 버튼·히터 끄기는 드라이버의 끄기 기억이 알리고 스스로 다시 끈다.
@@ -49,6 +53,7 @@ WRITE_FAIL_WHY = {"link_down": "통신 끊김", "fail": "쓰기 실패", "timeou
 OPENS = ("rv", "fv", "mv", "vent", "ar_valve", "o2_valve", "ms", "s1", "s2")      # 켜기 = 열기인 PLC 버튼
 PUSHES = ("door_up", "door_down", "buzz_stop")                                      # 이름이 곧 동작인 PLC 버튼
 TRY_AGAIN = "상태를 확인하고 필요하면 다시 조작하세요"
+LATE_START_S = 60.0             # 정지보다 이만큼까지 먼저 누른 시작만 '늦게 도착한 시작'으로 본다 — 더 이르면 웹 시계가 바뀐 것이다
 
 
 @dataclass
@@ -85,6 +90,9 @@ class ChkCore:
         self.config = config                    # system.ConfigApply(없으면 설정 명령은 UNKNOWN_COMMAND)
         self.writes_allowed = writes_allowed
         self._lock = threading.Lock()
+        self._stop_lock = threading.Lock()      # 정지 표시 — _lock 을 쥔 명령을 기다리지 않게 따로
+        self._stops = {"process": 0, "heater": 0, "all": 0}      # 받은 정지의 수(commands.STOP_CANCELS)
+        self._stop_asked: Dict[str, float] = {}                  # 그 정지를 웹에서 누른 시각(웹 시계) — 가장 늦은 것
 
     def _plc_up(self) -> bool:
         return self.links.get("plc", lambda: False)()
@@ -95,23 +103,80 @@ class ChkCore:
             return "local"
         return str(args.get("requestedBy") or args.get("by") or getattr(source, "value", source))
 
+    # ── 정지와 시작(W-30 보완 G31) ──
+    def stop_mark(self) -> Dict[str, int]:
+        """지금까지 받은 정지의 수 — 명령을 받은 때 적어 두고 command(mark=)로 넘기면, 실행할 때 그 사이에 정지가 왔는지 안다."""
+        with self._stop_lock:
+            return dict(self._stops)
+
+    def _note_stop(self, kind: str, asked: Optional[float]) -> None:
+        with self._stop_lock:
+            for k in C.STOP_CANCELS.get(kind, ()):
+                self._stops[k] += 1
+                if asked is not None:
+                    self._stop_asked[k] = max(asked, self._stop_asked.get(k, asked))
+
+    def _start_uses_heater(self, kind: str, a: dict) -> bool:
+        """이 시작이 히터를 켜는가 — 히터 쪽 정지가 취소할 시작을 가린다. 모르면 켜는 것으로 본다(끄는 쪽)."""
+        try:
+            if kind == "RECIPE_START":
+                return bool(self.process.list_uses_heater)
+            if kind in ("PROCESS_START", "MANUAL_BLOCK"):
+                bl = [a["block"]] if kind == "MANUAL_BLOCK" else a["blocks"] if "row" not in a else []   # 수동 행은 히터를 쓰지 않는다
+                return any(str(b.get("type", "")).startswith("heater") for b in bl)
+        except Exception:
+            pass
+        return True
+
+    def _check_cancelled(self, kind: str, a: dict, mark: Dict[str, int], asked: Optional[float]) -> int:
+        """시작 명령을 실행하기 바로 앞 — 받은 뒤에 정지가 왔거나 정지보다 먼저 누른 것이면 거부. 돌려주는 값 = 지금까지의 ALL STOP 수."""
+        keys = ("process", "heater") if self._start_uses_heater(kind, a) else ("process",)
+        with self._stop_lock:
+            late = any(self._stops[k] != mark[k] for k in keys)
+            old = asked is not None and any(0.0 <= self._stop_asked[k] - asked <= LATE_START_S
+                                            for k in keys if k in self._stop_asked)
+            n = self._stops["all"]
+        if late or old:
+            raise Rejected("START_CANCELLED", "시작을 처리하는 동안 정지 명령이 왔습니다" if late
+                           else "정지보다 먼저 누른 시작이 늦게 도착했습니다")
+        return n
+
+    def _start(self, kind: str, a: dict, source: Source, by: str, cid: Any, mark: Dict[str, int],
+               asked: Optional[float]) -> Optional[str]:
+        """시작 명령(_lock 안) — 정지가 이미 왔으면 하지 않고, 처리하는 사이에 ALL STOP 이 겹치면 켠 것을 다시 끈다."""
+        n = self._check_cancelled(kind, a, mark, asked)
+        r = self._run(kind, a, source, by, cid)
+        if (r is None or isinstance(r, Accepted)) and self.stop_mark()["all"] != n:
+            self.safety.output_off("시작 명령과 ALL STOP 이 겹쳐 다시 끔", "ALL_STOP")
+            raise Rejected("START_CANCELLED", "시작하는 동안 ALL STOP 이 와서 다시 껐습니다")
+        return r
+
     def command(self, kind: str, args: Optional[dict] = None, source: Source = Source.WEB, cid: Any = None,
-                by: Optional[str] = None) -> CmdResult:
+                by: Optional[str] = None, mark: Optional[Dict[str, int]] = None, asked: Optional[float] = None) -> CmdResult:
+        """mark = 명령을 받은 때의 stop_mark()(줄을 섰다가 실행하는 웹 명령 — 없으면 지금), asked = 웹에서 누른 시각(웹 시계 epoch 초)."""
         args = dict(args or {})
         by = str(by) if by else self.default_by(source, args)
         detail = ""
+        starting = kind in C.START_KINDS
+        if starting and mark is None:
+            mark = self.stop_mark()
+        elif kind in C.STOP_CANCELS:
+            self._note_stop(kind, asked)                  # 잠금을 기다리기 전에 — 기다리는 시작이 바로 알게
         tr = self.targets
-        if tr is not None and kind in ("PROCESS_START", "RECIPE_START") and self.process.state in C.IDLE_STATES:
-            try:
-                tr.refresh_wait(TG.START_WAIT_S)          # 장착 타겟을 새로 읽고 시작(최대 3 s — 잠금 밖에서, W-22 G)
-            except Exception:
-                pass
         try:
+            if starting:
+                self._check_cancelled(kind, args, mark, asked)      # 이미 취소된 시작은 타겟도 읽지 않는다
+            if tr is not None and kind in ("PROCESS_START", "RECIPE_START") and self.process.state in C.IDLE_STATES:
+                try:
+                    tr.refresh_wait(TG.START_WAIT_S)      # 장착 타겟을 새로 읽고 시작(최대 3 s — 잠금 밖에서, W-22 G)
+                except Exception:
+                    pass
             if kind == "ALL_STOP":
                 r = self._run(kind, args, source, by, cid)
             else:
                 with self._lock:
-                    r = self._run(kind, args, source, by, cid)
+                    r = (self._start(kind, args, source, by, cid, mark, asked) if starting
+                         else self._run(kind, args, source, by, cid))
         except Rejected as e:
             r, detail = e.reason, e.detail
         except Exception as e:                    # traceback 로그 + error 사건(W-29 N)
@@ -221,6 +286,7 @@ class ChkCore:
                 return self._why(p, lambda: p.resume(int(a["revision"]), by=by, source=src))
             return self._why(p, lambda: p.edit(int(a["revision"]), a["blocks"], by=by, source=src))
         if kind == "RECIPE_START":
+            self._check_seen_recipe(a)
             return self._why(p, p.start_recipe)               # 다시 검사 거부의 이유 문구도(W-27 F)
         if kind in ("MANUAL_BLOCK", "MANUAL_END"):
             if not hasattr(p, "manual_block"):
@@ -263,6 +329,16 @@ class ChkCore:
                 self.ig.filament_off(self._watch(kind, "Filament 끄기", "꺼짐이 읽힐 때까지 다시 보냄", by, cid))
             return None
         return "UNKNOWN_COMMAND"
+
+    def _check_seen_recipe(self, a: dict) -> None:
+        """RECIPE_START 의 name·updatedAt(확인창에서 본 레시피)이 지금 적재한 것과 다르면 거부(W-30 보완 G34). 없으면 보지 않는다."""
+        p = self.process
+        if not p.rows:
+            return                                            # 적재 없음 — 엔진이 RECIPE_NOT_LOADED
+        now = {"name": p.recipe_name or "", "updatedAt": str((p.recipe_origin or {}).get("updatedAt") or "")}
+        if any(a.get(k) is not None and a[k] != v for k, v in now.items()):
+            raise Rejected("RECIPE_STALE", f"지금 적재한 레시피는 '{now['name']}'입니다"
+                                           + (f"(웹 수정 {now['updatedAt']})" if now["updatedAt"] else ""))
 
     @staticmethod
     def _origin(a: dict, via: str) -> dict:
@@ -352,6 +428,8 @@ class ChkCore:
         if kind in ("HEATER_ON", "HEATER_SV", "HEATER_OFF") and h.recipe_running:
             return "HEATER_RECIPE_RUNNING"
         if kind in ("HEATER_ON", "HEATER_RECIPE_RUN"):
+            if self.safety.engine.stopping in ("all_stop", "output_off") and not self.safety.engine.stuck():
+                raise Rejected("STATE_NOT_ALLOWED", "정지 순서 중")      # 끄는 중인 히터를 다시 켜지 않게(W-30 보완 G31)
             if st.get("fault"):
                 return "HEATER_FAULT_ACTIVE"
             if not st.get("itl"):

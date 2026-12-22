@@ -81,6 +81,8 @@ CHK_REASONS: tuple = (
     Reason("DEVICE_PARAM_BUSY", "컨트롤러 값을 바꾸는 중", "reject"),
     Reason("RECIPE_COPY_MISSING", "장비 사본에 없는 레시피", "reject"),
     Reason("RECIPE_COPY_STALE", "화면이 본 레시피와 사본이 다름", "reject"),
+    Reason("RECIPE_STALE", "화면이 본 레시피와 다름", "reject"),
+    Reason("START_CANCELLED", "정지 명령이 와 시작 취소", "reject"),
     Reason("MANUAL_BLOCK_NOT_ALLOWED", "수동 조작에서 받지 않는 조작", "reject"),
     Reason("MANUAL_NOT_ACTIVE", "수동 조작 중 아님", "reject"),
     # 공정 중단(abort)
@@ -323,6 +325,13 @@ def _a(name, type_, required=True, **kw) -> ArgDef:
 C = CommandDef
 STOPPABLE = ACTIVE_STATES + ("STOPPING",)
 
+# 정지 명령 — 웹 명령을 받는 스레드가 앞 명령을 기다리지 않고 바로 실행한다. 시작 명령 — 먼저 누른 것이라도 실행하기 전에 정지가 오면
+# 실행하지 않는다(START_CANCELLED). 공정 STOP·ALL STOP 은 시작 모두를, 히터 쪽 정지는 히터를 켜는 시작만 취소한다(W-30 보완 G31).
+STOP_KINDS = ("PROCESS_STOP", "ALL_STOP", "BUZZ_STOP", "HEATER_STOP", "HEATER_RECIPE_STOP")
+START_KINDS = ("PROCESS_START", "RECIPE_START", "MANUAL_BLOCK", "HEATER_ON", "HEATER_RECIPE_RUN")
+STOP_CANCELS = {"PROCESS_STOP": ("process", "heater"), "ALL_STOP": ("process", "heater", "all"),
+                "HEATER_STOP": ("heater",), "HEATER_RECIPE_STOP": ("heater",)}
+
 COMMANDS: tuple = (
     # 정지 — 로컬 화면에서도. bench 모드에서는 worker 가 BENCH_READ_ONLY 로 거부하므로 로컬 화면은
     # "읽기 전용 — 조작은 장비 앞면으로" 를 표시해야 한다(로컬 화면 단계 할 일)
@@ -359,6 +368,9 @@ COMMANDS: tuple = (
       desc="적재가 없으면 아무것도 하지 않고 성공, 공정 중이면 PROCESS_RUNNING(v1 B5)", v1="RECIPE_CLEAR"),
     C("RECIPE_START", "적재 레시피 시작", (WEB,), "operator", IDLE_STATES,
       ("RECIPE_LOADED", "PLC_FRESH", "MV_OPEN", "MV_ITL_ON", "NO_HEATER_GAS", "HEATER_RECIPE_NO_CONFLICT"),
+      (_a("name", "str", False, desc="확인창에서 본 레시피 이름이다. 지금 적재한 레시피와 다르면 RECIPE_STALE"),
+       _a("updatedAt", "str", False, desc="확인창에서 본 레시피의 웹 수정 시각이다(state.recipe.updatedAt, 없으면 빈 문자열). 지금 적재한 "
+                                          "레시피와 다르면 RECIPE_STALE")),
       v1="RECIPE_PROCESS_START",
         desc="적재한 공정 레시피를 첫 행부터 차례로 시작한다. MV가 열려 있고 MV 인터락이 켜져 있어야 하며, 히터 가스 유지 중이거나 히터 레시피가 도는데 레시피에 히터 행이 있으면 "
              "거부된다."),
@@ -820,6 +832,8 @@ REASON_HELP: dict = {
     "POWER_SETTINGS": "덮개를 닫거나 오래 두면 노트북이 절전될 수 있습니다. 윈도우 전원 설정에서 덮개 닫기와 절전을 바꾸세요.",
     "RECIPE_COPY_MISSING": "고른 레시피가 장비 사본에 없습니다. 웹과 다시 맞춘 뒤 고르세요.",
     "RECIPE_COPY_STALE": "웹에서 레시피가 바뀌어 화면이 본 것과 장비 사본이 다릅니다. 목록을 다시 보고 고르세요.",
+    "RECIPE_STALE": "확인창을 연 뒤 적재한 레시피가 바뀌었습니다. 지금 레시피를 확인하고 다시 시작하세요.",
+    "START_CANCELLED": "시작을 처리하는 동안 정지 명령이 와서 시작하지 않았습니다. 필요하면 다시 시작하세요.",
     "TARGETS_FILLED": "레시피에 타겟 이름이 비어 있어 재고관리의 장착 타겟으로 채웠습니다.",
     "TARGETS_READ_FAILED": "재고관리에서 장착 타겟을 읽지 못했습니다. 공정은 그대로 진행합니다.",
     "OUTPUTS_CLEANUP": "STOP 으로 지난 공정이 남긴 출력을 정리했습니다.",
