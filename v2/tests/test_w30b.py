@@ -446,3 +446,241 @@ def test_b9_parse_r69_ignores_other_replies():
     assert parse_r69("V+100.0") == ""                            # 늦은 밸브 응답 — R69 응답이 아니다
     assert parse_r69("Q5+014.00") == ""
     assert parse_r69("1010") == ""
+
+
+# ───────────────────────── C. 히터 ─────────────────────────
+GAS = {"use_ar": True, "ar_flow": 20.0, "wp_mtorr": 5.0}
+HREG = {A["heater_sv"]: "D00012", A["heater_sv2"]: "D00035", A["heater_ramp_rate"]: "D00020",
+        A["heater_mv_limit"]: "D00018"}
+HCOIL = {A["heater_run"]: "RUN", A["heater_pv_sel"]: "M0004A"}
+
+
+def _hwrites(plc, n0=0):
+    """PLC 시뮬레이터가 받은 히터 쓰기(FC5·FC6) — (이름, 값)."""
+    out = []
+    for _, f in list(plc.frames)[n0:]:
+        if len(f) < 6:
+            continue
+        fc, addr, val = f[1], (f[2] << 8) | f[3], (f[4] << 8) | f[5]
+        if fc == 6 and addr in HREG:
+            out.append((HREG[addr], val))
+        elif fc == 5 and addr in HCOIL:
+            out.append((HCOIL[addr], val == 0xFF00))
+    return out
+
+
+def _heater_steps(r, target=60.0):
+    from v2.chk.heater_engine import parse_recipe_steps
+    return parse_recipe_steps([{"target_c": target, "ramp_c_per_min": 30, "soak_min": 1}], r.rig.cfg)
+
+
+@pytest.mark.parametrize("how", ["all_stop", "output_off"])
+@pytest.mark.parametrize("what", ["manual", "recipe"])
+@pytest.mark.parametrize("at", [2, 10, 30])
+def test_c10_stop_during_heater_gas_prep_never_turns_heater_on(tmp_path, how, what, at):
+    """히터 가스 준비 중 ALL STOP·공정 출력 끄기 — pending 이 남아 READY 판정 때 히터가 켜졌다."""
+    r = R(tmp_path, dict(FAST))
+    h = r.rig.heater
+    if what == "manual":
+        r.on(3, lambda: h.manual_on(60.0, dict(GAS)))
+    else:
+        r.on(3, lambda: h.recipe_run("R", _heater_steps(r), dict(GAS)))
+    stop = (r.cmd("ALL_STOP") if how == "all_stop"
+            else (lambda: r.rig.safety.output_off("시험 — 가스 준비 중 공정 출력 끄기")))
+    r.on(3 + at, stop)
+    on_after = []
+    r.rig.loop.tick_hooks.append(
+        lambda t: t.seq > 3 + at + 1 and r.plc.coils[A["heater_run"]] and on_after.append(t.seq))
+    r.run(260)
+    assert r.results[0] is None
+    assert not on_after, f"정지 뒤 히터가 켜짐(tick {on_after[:3]})"
+    assert h.pending is None
+    assert h.atm.state == "IDLE", h.atm.state
+    assert not h.recipe_running
+
+
+def test_c11_manual_off_during_prep_still_writes_run_off(tmp_path):
+    r = R(tmp_path, dict(FAST))
+    h = r.rig.heater
+    mark = {}
+    r.on(3, lambda: h.manual_on(60.0, dict(GAS)))
+    r.on(6, lambda: (mark.setdefault("n0", len(r.plc.frames)), h.manual_off()))
+    r.run(20)
+    assert ("RUN", False) in _hwrites(r.plc, mark["n0"]), "가스 준비 취소만 하고 RUN=0 을 쓰지 않음"
+    assert h.pending is None
+
+
+def test_c12_recipe_run_rejected_while_manual_prep(tmp_path):
+    r = R(tmp_path, dict(FAST))
+    h = r.rig.heater
+    got = {}
+    r.on(3, lambda: h.manual_on(60.0, dict(GAS)))
+    r.on(5, lambda: got.setdefault("why", h.recipe_run("R", _heater_steps(r), None)))
+    r.on(6, lambda: got.setdefault("why_gas", h.recipe_run("R", _heater_steps(r), dict(GAS))))
+    r.run(8)
+    assert got["why"] == "HEATER_ALREADY" and got["why_gas"] == "HEATER_ALREADY"
+    assert h.pending == ("manual_on", 60.0) and h.owner == "manual" and not h.recipe_running
+
+
+def test_c13_set_sv_updates_pending_and_gas_release_clears_it(tmp_path):
+    r = R(tmp_path, dict(FAST))
+    h = r.rig.heater
+    seen = {}
+    r.on(3, lambda: h.manual_on(60.0, dict(GAS)))
+    r.on(5, lambda: h.set_sv(80.0))
+    r.on(6, lambda: seen.setdefault("p", h.pending))
+    r.on(7, lambda: h.gas_release())
+    r.on(8, lambda: seen.setdefault("after", h.pending))
+    r.run(10)
+    assert seen["p"] == ("manual_on", 80.0)
+    assert seen["after"] is None
+
+
+def test_c13_set_sv_during_prep_used_when_ready(tmp_path):
+    r = R(tmp_path, dict(FAST, HEATER_CTRL_MODE="tc1"))
+    h = r.rig.heater
+    r.on(3, lambda: h.manual_on(60.0, dict(GAS)))
+    r.on(5, lambda: h.set_sv(45.0))
+    r.run(200)
+    assert h.st.get("run") is True
+    assert h.ramp.target() == 45.0 or abs((h.st.get("sv") or 0) - 45.0) < 0.5, (h.ramp.target(), h.st.get("sv"))
+
+
+@pytest.mark.ctrl_cfg
+def test_c14_set_sv_right_after_on_keeps_cascade(tmp_path):
+    """HEATER_ON 직후(다음 폴링 전) HEATER_SV — 운전 중이 아니라고 보고 캐스케이드를 멈췄다."""
+    r = R(tmp_path, dict(FAST))
+    h = r.rig.heater
+    assert h.tc2_pid
+
+    def go():
+        h.manual_on(60.0)
+        h.set_sv(55.0)
+    r.on(3, go)
+    r.run(30)
+    assert h.casc.is_active(), "켜기를 낸 직후 목표 변경이 캐스케이드를 멈춤"
+    assert h.casc.target() == 55.0
+    assert r.plc.coils[A["heater_run"]] is True
+
+
+@pytest.mark.parametrize("reg", ["heater_sv2", "heater_mv_limit", "heater_ramp_rate", "heater_sv"])
+def test_c15_heater_register_rewritten_when_readback_differs(reg):
+    rig = Rig()
+    d, sim = rig.d, rig.sim
+    vals = {"heater_sv2": 300, "heater_mv_limit": 900, "heater_ramp_rate": 3, "heater_sv": 450}
+    if reg == "heater_sv":
+        d.heater_set_sv(45.0)
+    else:
+        d.heater_set_reg(reg, vals[reg])
+    rig.second(2)
+    assert sim.regs[A[reg]] == vals[reg]
+    sim.regs[A[reg]] = 0                                        # 래더·사람이 아닌 이유로 값이 사라짐(쓰기 유실 흉내)
+    rig.second(6)
+    assert sim.regs[A[reg]] == vals[reg], "되읽은 값이 달라도 다시 쓰지 않음"
+    rig.done()
+
+
+def test_c15_pv_sel_rewritten_and_warn_when_still_differs():
+    rig = Rig()
+    d, sim = rig.d, rig.sim
+    sim.coils[A["heater_run"]] = True
+    sim.coils[A["heater_itl"]] = True
+    d.heater_set_pv_sel(True)
+    rig.second(2)
+    assert sim.coils[A["heater_pv_sel"]] is True
+    sim.coils[A["heater_pv_sel"]] = False
+    rig.second(6)
+    assert sim.coils[A["heater_pv_sel"]] is True
+    # 계속 다름(쓰기가 먹지 않음) → 경고
+    orig = sim._step
+
+    def stuck(dt):                                              # 쓰기가 먹지 않는 코일 흉내 — 래더가 늘 0 으로
+        orig(dt)
+        sim.coils[A["heater_pv_sel"]] = False
+    sim._step = stuck
+    rig.second(15)
+    assert "heater_reg_mismatch" in rig.kinds()
+    rig.done()
+
+
+def test_c15_ladder_clamp_is_command_and_run_not_reasserted():
+    rig = Rig()
+    d, sim = rig.d, rig.sim
+    from v2.chk import devices as D
+    d.heater_set_reg("heater_mv_limit", D.HEATER_DAC_PHYS_MAX + 200)      # 래더가 상한으로 자른다 — 그 값이 지령
+    sim.coils[A["heater_run"]] = True
+    d.heater_set_pv_sel(True)
+    rig.second(2)
+    sim.coils[A["heater_run"]] = False                          # RUN=0 이면 래더가 M0004A 를 0 으로 — 다시 켜지 않는다
+    rig.second(8)
+    n = len([k for k in rig.kinds() if k == "heater_reg_mismatch"])
+    assert n == 0
+    assert sim.regs[A["heater_mv_limit"]] == D.HEATER_DAC_PHYS_MAX
+    assert sim.coils[A["heater_pv_sel"]] is False and sim.coils[A["heater_run"]] is False
+    rig.done()
+
+
+def test_c16_process_heater_run_write_failure_retried_then_aborts(tmp_path):
+    r = R(tmp_path, dict(FAST))
+    h = r.rig.heater
+    plc = r.rig.plc
+    orig = plc.heater_run
+    calls = []
+
+    def failing(on, on_done=None, by="app"):
+        if on:
+            calls.append(on)
+            def boom(s):                                        # 실제 worker·콜백 길을 그대로 — 쓰기만 실패
+                raise RuntimeError("쓰기 거부(시험)")
+            return plc.submit_write("RUN=1", boom, on_done=on_done)
+        return orig(on, on_done=on_done, by=by)
+    plc.heater_run = failing
+    from v2.tests.test_process_engine import FULL_ROW
+    r.on(3, r.cmd("RECIPE_LOAD", {"name": "h", "rows": [FULL_ROW]}))
+    r.on(3, r.cmd("RECIPE_START"))
+    r.run(150)
+    assert len(calls) == 2, f"RUN=1 쓰기 실패 뒤 다시 쓰기 1회가 아님({len(calls)})"
+    ends = r.ev("run_end")
+    assert ends, "run_end 없음"
+    assert (ends[-1].data or {}).get("reason") == "HEATER_RUN_WRITE_FAILED" or ends[-1].code == "HEATER_RUN_WRITE_FAILED", ends[-1]
+
+
+def test_c17_heater_lock_not_held_while_taking_process_lock(tmp_path):
+    """HEATER_RECIPE_ABORT(_bounded)가 히터 잠금을 쥔 채 recipe_abort → _flush → heater_recipe_failed → 공정 잠금을 잡았다."""
+    r = R(tmp_path, dict(FAST))
+    h, p = r.rig.heater, r.rig.process
+    bad = []
+
+    class Spy:
+        def __init__(self, inner):
+            self.inner = inner
+
+        def acquire(self, *a, **k):
+            if h._lock._is_owned():
+                bad.append("acquire")
+            return self.inner.acquire(*a, **k)
+
+        def release(self):
+            return self.inner.release()
+
+        def __enter__(self):
+            self.acquire()
+            return self
+
+        def __exit__(self, *a):
+            self.release()
+
+        def _is_owned(self):
+            return self.inner._is_owned()
+
+    def go():
+        assert h.recipe_run("R", _heater_steps(r), None) is None
+        p._lock = Spy(p._lock)
+    r.on(3, go)
+    r.on(4, r.cmd("PROCESS_START", {"row": MAIN_ROW}))
+    r.on(30, lambda: r.rig.safety.engine.execute_action("HEATER_RECIPE_ABORT", {"reason": "HEATER_FAULT_ACTIVE"})
+         if hasattr(r.rig.safety.engine, "execute_action") else
+         r.rig.safety._handlers()["HEATER_RECIPE_ABORT"]({"reason": "HEATER_FAULT_ACTIVE"}, lambda *a: None))
+    r.run(40)
+    assert not h.recipe_running
+    assert not bad, "히터 잠금을 쥔 채 공정 잠금을 잡음"

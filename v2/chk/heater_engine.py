@@ -89,8 +89,8 @@ class HeaterPort:
     def ramp(self, counts: int) -> None:
         self.plc.heater_set_reg("heater_ramp_rate", int(counts))
 
-    def run(self, on: bool) -> None:
-        self.plc.heater_run(bool(on), by="heater")
+    def run(self, on: bool, on_done=None) -> None:
+        self.plc.heater_run(bool(on), on_done=on_done, by="heater")
 
     def mv_limit(self, v: int) -> None:
         self.plc.heater_set_reg("heater_mv_limit", int(v))
@@ -1128,6 +1128,14 @@ class Atmosphere:
         self._msg("info", f"[가스] 도입 시작 · 목표 {sp1:.2f} mTorr ({len(steps)}단계)")
         return None
 
+    def cancel(self, reason: str) -> bool:
+        """ALL STOP·공정 출력 끄기가 가스 밸브·유량을 이미 끔 — 준비·유지 절차를 버리고 IDLE(해제 순서 없이, W-30 보완 C10)."""
+        if self.state == self.IDLE:
+            return False
+        self.state, self.runner = self.IDLE, None
+        self._msg("info", f"[가스] 취소: {reason}")
+        return True
+
     def release(self, reason: str) -> None:
         if self.state in (self.IDLE, self.RELEASING):
             return
@@ -1165,6 +1173,9 @@ class HeaterEngine:
         self.clock, self.cfg, self.plc, self.mfc = clock, cfg, plc, mfc
         self.on_event = on_event
         self.on_error = None                     # (where, 예외) — 사건 전달 예외 알림(W-29 N)
+        self.on_process_abort: Callable[[str], None] = lambda code: None   # 공정 중단 요청(RUN=1 쓰기 실패 — W-30 보완 C16)
+        self._run_sent: Optional[float] = None   # RUN=1 을 낸 시각 — 그 뒤 첫 폴링 전까지 '켜는 중'(C14)
+        self._run_retry: Optional[dict] = None   # 공정 RUN=1 쓰기 실패 — 통신이 되면 1회 다시(C16)
         self.process_active = process_active
         self.port = HeaterPort(plc)
         self._lock = threading.RLock()
@@ -1254,6 +1265,10 @@ class HeaterEngine:
             self._after.append(lambda: self._on_recipe_failed(code))
 
     def _flush(self) -> None:
+        """잠금 밖에서 부를 것(공정 중단 등)을 실행 — 히터 잠금을 쥔 채로는 하지 않는다(쥐고 있으면 잠금을 푸는 쪽이 다시
+        부른다. 히터 잠금 → 공정 잠금 순서가 생기지 않게, W-30 보완 C17)."""
+        if self._lock._is_owned():
+            return
         while self._after:
             fn = self._after.pop(0)
             try:
@@ -1317,6 +1332,11 @@ class HeaterEngine:
         with self._lock:
             st = self.status_of(poll.values)
             self.st = st
+            t_poll = getattr(poll, "t_mono", None)
+            if self._run_sent is not None and (t_poll is None or t_poll >= self._run_sent):
+                self._run_sent = None                   # RUN=1 쓰기 뒤에 시작한 폴링 — 이제 읽은 RUN 이 기준
+            if self._run_retry is not None and not self._run_retry.get("sent"):
+                self._retry_run()
             run = bool(st.get("run"))
             edge = "rise" if run and self._prev_run is False else ("fall" if self._prev_run and not run else None)
             self._prev_run = run
@@ -1414,14 +1434,15 @@ class HeaterEngine:
         elif not self.ramp.start(v, float(self.cfg["HEATER_RAMP_RATE_C_PER_MIN"]), "수동"):
             self.port.target(v)
         self.port.run(True)
+        self._run_sent = self.clock.monotonic()
 
     def manual_off(self) -> None:
         with self._lock:
             self.handed_over = False                    # 히터 카드로 끔 — 지난 공정이 남긴 히터가 아니다
-            if self.pending is not None:
+            if self.pending is not None:                # 가스 준비 취소 — 그래도 RUN=0 까지 간다(W-30 보완 C11)
                 self.pending = None
                 self.atm.release("사용자 취소")
-                return
+            self._run_sent = None
             self.ramp.stop()
             self.casc.stop("수동 OFF")                   # M0004A OFF → D00035=0 을 RUN OFF 보다 먼저 보낸다
             self.port.run(False)
@@ -1430,10 +1451,13 @@ class HeaterEngine:
 
     def set_sv(self, v: float) -> None:
         with self._lock:
-            if self.st.get("run") and self.tc2_pid:
+            if self.pending is not None and self.pending[0] == "manual_on":
+                self.pending = ("manual_on", float(v))    # 가스 준비 뒤 켤 목표도 바꾼다(W-30 보완 C13)
+            running = bool(self.st.get("run")) or self._run_sent is not None   # 켜기를 낸 직후(다음 폴링 전)도 운전 중(C14)
+            if running and self.tc2_pid:
                 # 운전 중 목표 변경 — 캐스케이드는 끊지 않고 목표만 바꾼다(TC2 제어 유지, 하강은 즉시)
                 self.casc.start(v, float(self.cfg["HEATER_RAMP_RATE_C_PER_MIN"]), "수동")
-            elif self.st.get("run"):
+            elif running:
                 self.ramp.stop(restore_rate=False)
                 if not self.ramp.start(v, float(self.cfg["HEATER_RAMP_RATE_C_PER_MIN"]), "수동"):
                     self.port.target(v)
@@ -1445,7 +1469,27 @@ class HeaterEngine:
     def gas_release(self) -> None:
         with self._lock:
             self.atm_hold = False
+            self._drop_pending()                        # 가스를 풀면 준비 뒤 할 일도 없다(W-30 보완 C13)
             self.atm.release("사용자 해제")
+
+    def _drop_pending(self) -> None:
+        if self.pending is None:
+            return
+        what, self.pending = self.pending, None
+        if what[0] == "recipe" and self.owner == "recipe" and not self.recipe.is_running():
+            self.owner = None
+        elif what[0] == "manual_on" and self.owner == "manual" and not self.st.get("run"):
+            self.owner = None
+
+    def cancel_for_stop(self, why: str) -> None:
+        """ALL STOP·공정 출력 끄기 맨 앞(W-30 보완 C10) — 가스 준비 뒤 할 일을 지우고 준비·유지를 취소한다. 두 순서 모두 가스
+        밸브·유량을 끄므로 해제 순서 없이 IDLE. 레시피가 돌지 않아도 한다."""
+        with self._lock:
+            self._drop_pending()
+            self.atm_hold = False
+            self._run_retry = None
+            if self.atm.cancel(why):
+                self._emit(HeaterEvent("gas", "warn", f"히터 가스 준비·유지 취소: {why}", "HEATER_GAS_CANCELLED"))
 
     # ── 히터 레시피 ──
     def recipe_run(self, name: str, steps: List[RecipeStep], gas: Optional[dict] = None) -> Optional[str]:
@@ -1453,6 +1497,8 @@ class HeaterEngine:
             self.reject_detail = ""
             if self.recipe.is_running():
                 return "HEATER_RECIPE_RUNNING"
+            if self.pending is not None:
+                return "HEATER_ALREADY"                    # 가스 준비 중(수동 켜기·레시피) — 끝나거나 취소한 뒤(W-30 보완 C12)
             self.ramp.stop()
             self.recipe.load(name, steps)
             self.owner = "recipe"
@@ -1523,8 +1569,39 @@ class HeaterEngine:
             elif not self.ramp.start(float(target), rate, "공정"):
                 self.port.ramp(ramp_raw(rate))                 # 감속 접근을 못 쓰면 이 행의 램프 속도로 SV 직접(v1)
                 self.port.target(float(target))
-            self.port.run(True)
+            self._run_retry = None
+            self.port.run(True, on_done=self._process_run_done)
+            self._run_sent = self.clock.monotonic()
             self.proc.update(target=float(target), phase="RAMP", t0=None)
+
+    def _process_run_done(self, res) -> None:
+        """공정 RUN=1 쓰기 결과(W-30 보완 C16) — 실패면 통신이 돌아온 뒤 1회 다시 쓰고, 그래도 안 되면 공정 중단."""
+        st = getattr(res, "status", None)
+        if res is None or st in ("ok", "cancelled", "rejected"):
+            return
+        with self._lock:
+            if self.owner != "process":
+                return
+            r = self._run_retry
+            if r is None:
+                self._run_retry = {"sent": False, "why": getattr(res, "reason", "") or st}
+                self._emit(HeaterEvent("run", "warn", f"히터 RUN=1 쓰기 실패({getattr(res, 'reason', '') or st}) — "
+                                       "통신이 되면 한 번 더 씀", "HEATER_RUN_WRITE_FAILED"))
+            elif r.get("sent"):
+                self._run_retry = None
+                why = getattr(res, "reason", "") or st
+                self._emit(HeaterEvent("run", "error", f"히터 RUN=1 을 다시 써도 실패({why}) — 공정 중단",
+                                       "HEATER_RUN_WRITE_FAILED"))
+                self._after.append(lambda: self.on_process_abort("HEATER_RUN_WRITE_FAILED"))
+        self._flush()
+
+    def _retry_run(self) -> None:
+        if self.owner != "process":
+            self._run_retry = None
+            return
+        self._run_retry["sent"] = True
+        self.port.run(True, on_done=self._process_run_done)
+        self._run_sent = self.clock.monotonic()
 
     def process_adjust(self, target: Optional[float] = None, rate: Optional[float] = None) -> bool:
         """공정 중 수정(PROCESS_ADJUST heater.target·heater.ramp) — 공정이 히터 램프·목표를 낸 뒤면 바로:
@@ -1779,6 +1856,7 @@ class HeaterEngine:
         with self._lock:
             self.ramp.stop(restore_rate=False)
             self.casc.stop("넘긴 히터 끄기")
+            self._run_sent = None
             self.port.run(False)
             self.port.ramp(ramp_raw(self.cfg["HEATER_RAMP_RATE_C_PER_MIN"]))
             if self.owner == "manual":
@@ -1797,6 +1875,7 @@ class HeaterEngine:
         with self._lock:
             self.ramp.stop(restore_rate=False)
             self.casc.stop("공정 히터 OFF")              # 꺼져 있으면 아무것도 하지 않는다
+            self._run_sent, self._run_retry = None, None
             self.port.run(False)
             self.port.ramp(ramp_raw(self.cfg["HEATER_RAMP_RATE_C_PER_MIN"]))
             if self.owner == "process":

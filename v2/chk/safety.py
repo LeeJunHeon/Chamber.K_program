@@ -456,6 +456,7 @@ class ChkSafety:
         self.plc, self.mfc, self.dc, self.rfp, self.ig = plc, mfc, dc, rfp, ig
         self.engine = SafetyEngine(clock, build_rules(cfg), cfg, self._handlers(), process, on_event)
         self.engine.stop_steps = self.stop_steps
+        self.engine.before_off = self._heater_prep_cancel   # ALL STOP·공정 출력 끄기 맨 앞 — 히터 가스 준비 취소(W-30 보완 C10)
         self.engine.bench = bench                 # bench 에서 BENCH_READ_ONLY 거부는 조치 실패가 아니다(5-14)
         self.engine.bench_info_rules = frozenset({"S41"})   # 종료 때 히터 RUN=0 — bench 에서는 보내지 않는 것이 정상
         self.engine.all_stop_steps = self.all_stop_steps
@@ -706,6 +707,11 @@ class ChkSafety:
         if code and code not in ("USER_STOP",) and self.process.active:
             self.engine.abort(code, rule="heater_recipe")
 
+    def heater_process_abort(self, code: str) -> None:
+        """공정 히터 RUN=1 을 다시 써도 실패(W-30 보완 C16) — 공정이 돌면 중단."""
+        if code and self.process.active:
+            self.engine.abort(code, rule="heater")
+
     def heater_casc_abort(self, code: str) -> None:
         """캐스케이드 TC1 탈락 의심(HEATER_CASCADE_ALARM_ACTION=abort) — 공정이 히터를 소유하면 공정 중단(v1 _on_heater_casc_alert)."""
         if code and self.process.active:
@@ -822,6 +828,26 @@ class ChkSafety:
                            {"1": lambda: p.heater_recipe_running, "2": lambda: p.active or p.state == "STOPPING"},
                            {"HEATER_RECIPE_ABORT": {"reason": code}, "PROCESS_ABORT": {"reason": code}})
 
+    def _heater_recipe_abort(self, code: str) -> Optional[str]:
+        """히터 잠금 안에서 레시피를 멈추고, 그 뒤처리(공정 중단 등 — 공정 잠금)는 히터 잠금을 완전히 푼 뒤에(W-30 보완 C17)."""
+        h = self.heater
+        if h is None:
+            return self._bounded(None, lambda: self.process.heater_recipe_abort(code), "히터 레시피 중단")
+        why = self._bounded(getattr(h, "_lock", None), lambda: h.recipe_abort(code), "히터 레시피 중단")
+        if hasattr(h, "_flush"):
+            h._flush()
+        return why
+
+    def _heater_prep_cancel(self, why: str) -> None:
+        """ALL STOP·공정 출력 끄기 맨 앞(W-30 보완 C10) — 히터 가스 준비 뒤 켜기를 지우고 준비를 취소한다. 잠금을 못 잡아도
+        켜기 예약(pending)은 먼저 지운다(대입 하나)."""
+        h = self.heater
+        if h is None or not hasattr(h, "cancel_for_stop"):
+            return
+        h.pending = None
+        self._bounded(getattr(h, "_lock", None), lambda: h.cancel_for_stop(why), "히터 가스 준비 취소")
+        h._flush()
+
     # ── 처리기 ──
     def _bounded(self, lock, fn, what: str) -> Optional[str]:
         """lock 을 SEQ_LOCK_WAIT_S 까지 기다려 잡고 fn() — 못 잡으면 'LOCK_BUSY'(정지 순서를 막지 않게, W-27 B).
@@ -895,10 +921,7 @@ class ChkSafety:
             "NOTIFY": notify,
             "HEATER_FORCE_OFF": heater_off,
             "HEATER_RESIDUAL_CLEAR": residual,
-            "HEATER_RECIPE_ABORT": lambda a, done: done(self._bounded(
-                getattr(self.heater, "_lock", None),
-                lambda: (self.heater.recipe_abort if self.heater else p.heater_recipe_abort)(a.get("reason", "")),
-                "히터 레시피 중단")),
+            "HEATER_RECIPE_ABORT": lambda a, done: done(self._heater_recipe_abort(a.get("reason", ""))),
             "HEATER_GAS_HOLD": lambda a, done: ((self.heater.gas_hold if self.heater else p.heater_gas_hold)(), done(None)),
             "DC_SAFE_OFF": lambda a, done: dc.output_off_confirmed(on_done=_seq(done)),
             "RFP_SAFE_OFF": lambda a, done: (rfp.rf_off_confirmed(on_done=_req(done)) if self.cfg.get("RFPULSE_ENABLED", True)

@@ -94,6 +94,14 @@ BY_LABEL = {"web": "웹", "hmi": "노트북", "process": "공정", "safety": "�
 PROCESS_OFF = ("ms", "s1", "s2", "ar_valve", "o2_valve", "rf_dac", "rf_dac_enable", "heater_run")
 OFF_RESEND_PERIOD_S = 1.0
 OFF_ANNOUNCE_AFTER_S = 1.5         # 쓰기가 성공했는데 이만큼 지나도 꺼짐이 읽히지 않으면 남은 것으로 알린다
+# 히터 설정 레지스터 되읽기 확인(W-30 보완 C15) — 지령과 되읽은 값이 HREG_MISMATCH_S 넘게 다르면 다시 쓰고(HREG_REWRITES 회),
+# 그래도 다르면 경고. RUN 은 넣지 않는다(되읽기가 0 이라고 다시 켜지 않는다).
+HREG_CHECK = ("heater_sv", "heater_sv2", "heater_mv_limit", "heater_ramp_rate", "heater_pv_sel")
+HREG_MISMATCH_S = 3.0
+HREG_REWRITES = 2
+HREG_NAME = {"heater_sv": "D00012", "heater_sv2": "D00035", "heater_mv_limit": "D00018", "heater_ramp_rate": "D00020",
+             "heater_pv_sel": "M0004A"}
+
 OFF_LABEL = {"rf_dac": "RF 설정값", "rf_dac_enable": "RF DAC 출력 허용"}
 
 
@@ -184,6 +192,7 @@ class PlcDriver:
         # 끄기 보장(W-30 보완 A1) — 이름 → {t0, by, sent, inflight, failed, ok_at}
         self._off: Dict[str, Dict[str, Any]] = {}
         self._off_lock = threading.Lock()
+        self._hreg: Dict[str, dict] = {}                 # 히터 설정 레지스터 지령(W-30 보완 C15)
         self._off_announced: Dict[str, float] = {}      # OUTPUT_OFF_PENDING 로 알린 이름 → 알린 시각
         self._off_t_first: Optional[float] = None       # 이번 남은 끄기의 첫 알림 시각(OUTPUT_OFF_APPLIED 걸린 시간)
         self._heater_off_announced = False              # 예전 heater_off_pending·applied 사건(호환)
@@ -410,6 +419,8 @@ class PlcDriver:
         if self._off or self._off_announced:          # 끄기 보장(W-30 보완 A1 — 예전 보류된 히터 OFF 를 합침)
             self._off_check_poll(poll)
             self._off_service(True)
+        if self._hreg:
+            self._hreg_check(poll)
         for f in self.fast_listeners:
             f(poll)
 
@@ -748,7 +759,72 @@ class PlcDriver:
 
     def heater_set_sv(self, temp_c: float, on_done=None) -> None:
         raw = max(0, min(32767, _X10(temp_c)))
-        self.submit_write(f"SV={temp_c}", lambda s: self._client(s).write_reg(_ADDR["heater_sv"].addr, raw), on_done=on_done)
+
+        def fn(s):
+            self._client(s).write_reg(_ADDR["heater_sv"].addr, raw)
+            self._hreg_wrote("heater_sv", raw)
+        self.submit_write(f"SV={temp_c}", fn, on_done=on_done)
+
+    # ── 히터 설정 레지스터 되읽기 확인(W-30 보완 C15) ──
+    def _hreg_wrote(self, name: str, raw) -> None:
+        with self._off_lock:
+            self._hreg[name] = {"raw": raw, "t": self.clock.monotonic(), "bad_since": None, "tries": 0, "warned": False}
+
+    def _hreg_expect(self, name: str, raw, poll):
+        """래더가 고정·클램프하는 값이면 그 값이 지령이다 — D00018 ≤ DAC 물리 상한, D00012 ≤ SV 한계(D 읽은 값),
+        RUN=0 이면 M0004A=0(래더 리셋)."""
+        if name == "heater_mv_limit":
+            return min(int(raw), D.HEATER_DAC_PHYS_MAX)
+        if name == "heater_sv":
+            lim = self._raw("heater_sv_limit", poll.coils, poll.regs)
+            return min(int(raw), int(lim)) if lim else int(raw)
+        if name == "heater_pv_sel":
+            return bool(raw) and bool(self._raw("heater_run", poll.coils, poll.regs))
+        return int(raw)
+
+    def _hreg_check(self, poll) -> None:
+        now = self.clock.monotonic()
+        t_poll = poll.t_mono if poll.t_mono is not None else now
+        redo, warn, ok_again = [], [], []
+        with self._off_lock:
+            for name, e in list(self._hreg.items()):
+                if t_poll < e["t"]:
+                    continue                                  # 쓰기 전에 시작한 폴링 — 판정하지 않는다
+                exp = self._hreg_expect(name, e["raw"], poll)
+                if name == "heater_pv_sel" and not exp and e["raw"]:
+                    e["raw"] = False                           # 래더가 RUN=0 으로 리셋 — 그 값이 지령(다시 켜지 않는다)
+                got = self._raw(name, poll.coils, poll.regs)
+                same = (bool(got) == bool(exp)) if name == "heater_pv_sel" else int(got) == int(exp)
+                if same:
+                    if e["warned"]:
+                        ok_again.append(name)
+                    e["bad_since"], e["tries"], e["warned"] = None, 0, False
+                    continue
+                if e["bad_since"] is None:
+                    e["bad_since"] = now
+                elif now - e["bad_since"] > HREG_MISMATCH_S:
+                    if e["tries"] < HREG_REWRITES:
+                        e["tries"] += 1
+                        e["bad_since"] = now
+                        redo.append((name, exp, got, e["tries"]))
+                    elif not e["warned"]:
+                        e["warned"] = True
+                        warn.append((name, exp, got))
+        for name, exp, got, n in redo:
+            self._emit("heater_reg_rewrite", f"{HREG_NAME[name]} 지령 {exp} · 읽음 {got} — 다시 씀({n}회째)")
+            self._hreg_rewrite(name, exp)
+        for name, exp, got in warn:
+            self._emit("heater_reg_mismatch", f"{HREG_NAME[name]} 지령 {exp} · 읽음 {got} — {HREG_REWRITES}회 다시 써도 다름. "
+                       "PLC 를 확인하세요", "HEATER_REG_MISMATCH")
+        for name in ok_again:
+            self._emit("heater_reg_ok", f"{HREG_NAME[name]} 지령과 읽은 값이 다시 같음")
+
+    def _hreg_rewrite(self, name: str, exp) -> None:
+        addr = _ADDR[name].addr
+        if name == "heater_pv_sel":
+            self.submit_write(f"PV_SEL={int(exp)} 다시", lambda s: self._wc(self._client(s), addr, bool(exp), "heater"))
+        else:
+            self.submit_write(f"{HREG_NAME[name]}={exp} 다시", lambda s: self._client(s).write_reg(addr, int(exp)))
 
     def heater_run(self, on: bool, on_done=None, by: str = "app") -> None:
         """RUN 쓰기. ON 은 write 순위, OFF 는 safety 순위 — OFF 는 끄기 기억(W-30 보완 A1)에 넣어 링크가 없거나 쓰기가
@@ -784,13 +860,16 @@ class PlcDriver:
         """urgent = 히터 끄기와 같은 줄(safety 우선순위)로 — 2단 제어 해제(D00035=0)가 RUN OFF 보다 늦게 나가지 않게."""
         if name not in ("heater_mv_limit", "heater_ramp_rate", "heater_sv2"):
             raise ValueError(name)
-        self.submit_write(f"{name}={raw}", lambda s: self._client(s).write_reg(_ADDR[name].addr, int(raw)),
-                          kind="safety" if urgent else "write", on_done=on_done)
+        def fn(s):
+            self._client(s).write_reg(_ADDR[name].addr, int(raw))
+            self._hreg_wrote(name, int(raw))
+        self.submit_write(f"{name}={raw}", fn, kind="safety" if urgent else "write", on_done=on_done)
 
     def heater_set_pv_sel(self, on: bool, on_done=None, urgent: bool = False, by: str = "heater") -> None:
-        self.submit_write(f"PV_SEL={int(on)}",
-                          lambda s: self._wc(self._client(s), _ADDR["heater_pv_sel"].addr, on, by),
-                          kind="safety" if urgent else "write", on_done=on_done)
+        def fn(s):
+            self._wc(self._client(s), _ADDR["heater_pv_sel"].addr, on, by)
+            self._hreg_wrote("heater_pv_sel", bool(on))
+        self.submit_write(f"PV_SEL={int(on)}", fn, kind="safety" if urgent else "write", on_done=on_done)
 
     def _rf_kill(self) -> None:
         """RF 끄기 세대 +1 — 이 뒤에 실행되는, 그 전에 만든 DAC 쓰기(값 > 0 이면 M00200 을 다시 켬)는 버린다(W-23 H4)."""

@@ -247,6 +247,7 @@ class ChkSystem:
                                    on_recipe_failed=lambda code: self.safety.heater_recipe_failed(code),
                                    on_casc_abort=lambda code: self.safety.heater_casc_abort(code),
                                    learned_path=Path(data_dir) / LEARNED_FILE)
+        self.heater.on_process_abort = lambda code: self.safety.heater_process_abort(code)   # W-30 보완 C16
         self.links = {k: (lambda x=x: x.ready) for k, x in self.workers.items()}
         if simple_process:
             self.process = SimpleProcess()

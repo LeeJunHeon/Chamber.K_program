@@ -436,6 +436,7 @@ class SafetyEngine:
             if self.process.active and self.run_reason is None:
                 self.run_reason = "ALL_STOP"
         self._emit(SafetyEvent("fired", "ALL_STOP", "ALL_STOP", f"이전 정지 상태 {prev}", "error", self.clock.wall()))
+        self._before_off("ALL STOP")
         try:
             steps = self.all_stop_steps()
         except Exception as e:                        # 목록을 못 만들면 조건 없이 표 그대로(장비 쪽 기본)
@@ -457,6 +458,7 @@ class SafetyEngine:
                 self.stopping = "output_off"
                 if self.process.active and self.run_reason is None:
                     self.run_reason = code
+        self._before_off("공정 출력 끄기")
         if busy:
             self._emit(SafetyEvent("also", "OUTPUT_OFF", "AUTO_OUTPUT_OFF", f"공정 출력 끄기 진행 중 — {why}, 이벤트만",
                                    "warn", t))
@@ -469,6 +471,16 @@ class SafetyEngine:
             steps = self.output_off_fallback_steps(code)
         self._start_seq("output_off", steps)
         return True
+
+    def _before_off(self, why: str) -> None:
+        """ALL STOP·공정 출력 끄기 맨 앞에서 부를 것(장비 쪽 before_off — 히터 가스 준비 취소, W-30 보완 C10). 예외여도 끄기는 간다."""
+        fn = getattr(self, "before_off", None)
+        if fn is None:
+            return
+        try:
+            fn(why)
+        except Exception as e:
+            self._internal("before_off", e, rule="before_off", text="끄기 앞 정리")
 
     # 장비 쪽이 덮어쓴다
     def stop_steps(self, skip=()) -> List[Step]:

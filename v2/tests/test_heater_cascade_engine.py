@@ -9,6 +9,7 @@
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -293,5 +294,8 @@ def test_manual_off_and_set_sv_routes():
     assert h.casc.state == "idle" and h.plc.calls[-1] == ("run", False)
     h.st["run"] = False
     h.manual_on(300.0)
+    # W-30 보완 C14: 켜기를 낸 직후(다음 폴링 전)는 '켜는 중'이다 — 꺼져 있음은 켜기 뒤의 폴링이 RUN=0 으로 읽힌 때(기대값은 그대로)
+    h.on_poll(SimpleNamespace(values={"heater.run": False, "heater.pv": 100.0, "heater.itl": True, "heater.fault": False},
+                              t_mono=h.clock.monotonic()))
     h.set_sv(200.0)                                   # 꺼져 있으면 목표만 기록(캐스케이드 해제)
     assert h.casc.state == "idle" and h.plc.calls[-1] == ("sv", 200.0)
