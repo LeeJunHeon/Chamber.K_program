@@ -41,7 +41,7 @@ STAGES = {
     "dc": ("GAS_INTRO", "POWER_WAIT", "MAIN", "STOPPING"),
     "rf": ("GAS_INTRO", "POWER_WAIT", "MAIN", "STOPPING"),
     "rfp": ("GAS_INTRO", "POWER_WAIT", "MAIN", "STOPPING"),
-    "ig": ("BASE_WAIT", "GAS_INTRO", "MAIN", "STOPPING"),
+    "ig": ("BASE_WAIT", "GAS_INTRO", "POWER_WAIT", "MAIN", "STOPPING"),
     "heat": ("GAS_INTRO", "HEATER_RAMP", "POWER_WAIT", "MAIN", "STOPPING"),
 }
 # 시험 시간을 줄이려고 빠르게 — 순서·판정과는 관계없다. 모의 RF 는 보정 없이 DAC 4000 = 600 W, 반사 1 %

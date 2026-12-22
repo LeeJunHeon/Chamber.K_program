@@ -12,6 +12,7 @@ import threading
 
 import pytest
 
+from v2.chk.commands import PLC_BUTTONS
 from v2.chk.sim.plc_sim import A
 from v2.common.worker import Request
 from v2.tests import test_fault_matrix as FM
@@ -207,6 +208,39 @@ def test_a1_rf_set_dac_zero_resent():
     r.done()
 
 
+OFF_CALLS = {                                                       # 부르는 끄기 → 꺼져야 하는 대상
+    "coils_off": (lambda d: d.coils_off(["ms", "ar_valve"]), ("ms", "ar_valve")),
+    "set_button": (lambda d: d.set_button("s2", False, by="web"), ("s2",)),
+    "rf_off": (lambda d: d.rf_off(), ("rf_dac", "rf_dac_enable")),
+    "rf_set_dac": (lambda d: d.rf_set_dac(0), ("rf_dac",)),
+    "outputs_off": (lambda d: d.outputs_off(), ("ms", "s2", "ar_valve", "rotary", "mv", "heater_run", "rf_dac", "rf_dac_enable")),
+    "heater_run": (lambda d: d.heater_run(False), ("heater_run",)),
+}
+
+
+@pytest.mark.parametrize("fault", ["disconnect", "no_response"])
+@pytest.mark.parametrize("call", list(OFF_CALLS))
+def test_a1_every_off_call_is_remembered(call, fault):
+    """항목 1 의 '전부' — 여섯 가지 끄기 모두 통신이 안 되는 3 s 안에 내도 돌아온 뒤 꺼진다. 부르지 않은 대상은 그대로 둔다."""
+    r = Rig()
+    on = ("ms", "s2", "ar_valve", "rotary", "mv")
+    for n in on:
+        r.sim.coils[A[n]] = True
+    r.d.heater_run(True)
+    r.d.rf_set_power(300.0)
+    r.second(3)
+    is_on = lambda n: r.sim.regs[A[n]] > 0 if n == "rf_dac" else bool(r.sim.coils[A[n]])
+    every = on + ("heater_run", "rf_dac", "rf_dac_enable")
+    assert all(is_on(n) for n in every)
+    off, targets = OFF_CALLS[call]
+    t = r.c.monotonic()
+    r.sim.add_fault(fault, t, t + 3.0)
+    off(r.d)
+    r.second(12)
+    assert [n for n in every if is_on(n)] == [n for n in every if n not in targets]
+    r.done()
+
+
 # ───────────────────────── A2. 대상별 세대 — 끄기 전에 만든 켜기는 버린다 ─────────────────────────
 def test_a2_heater_run_on_queued_before_off_is_dropped():
     r = Rig()
@@ -219,14 +253,16 @@ def test_a2_heater_run_on_queued_before_off_is_dropped():
     r.done()
 
 
-def test_a2_button_on_queued_before_off_is_dropped():
+@pytest.mark.parametrize("name", [b.addr for b in PLC_BUTTONS])
+def test_a2_button_on_queued_before_off_is_dropped(name):
+    """항목 2 의 '모든 버튼 코일'."""
     r = Rig()
     r.second(1)
     _block(r, 0.3)
-    r.d.set_button("ms", True, by="process")
-    r.d.coils_off(["ms"])
+    r.d.set_button(name, True, by="process")
+    r.d.coils_off([name])
     r.second(3)
-    assert r.sim.coils[A["ms"]] is False, "끄기 뒤에 묵은 켜기가 실행됨"
+    assert r.sim.coils[A[name]] is False, "끄기 뒤에 묵은 켜기가 실행됨"
     r.done()
 
 
@@ -430,14 +466,17 @@ def test_b7_valve_resend_does_not_undo_later_open(gap):
     r.done()
 
 
-@pytest.mark.parametrize("gap", [0.0, 0.1, 0.3, 0.6])
-def test_b7_onoff_verify_resend_does_not_undo_flow_off(gap):
+@pytest.mark.parametrize("how,gap", [("channel", g) for g in (0.0, 0.1, 0.15, 0.2, 0.25, 0.3, 0.6)]
+                         + [("onoff", g) for g in (0.0, 0.05, 0.1, 0.3)])
+def test_b7_onoff_verify_resend_does_not_undo_flow_off(how, gap):
+    """유량 켜기 절차의 L0 재전송이 뒤에 나온 유량 끄기를 되돌린다 — 끄기는 성공으로 끝났는데 유량이 켜져 남았다.
+    고치기 전에 어긋난 간격: 채널 켜기 0.15~0.25 s, 전체 켜기 0~0.1 s."""
     r = _mfc_rig()
-    r.d.set_channel(1, True)
+    r.d.set_channel(1, True) if how == "channel" else r.d.set_onoff("1000")
     r.c.wait_until(r.c.monotonic() + gap)
     r.d.all_flow_off()
     r.c.wait_until(r.c.monotonic() + 30.0)
-    assert r.sim.on[0] is False, f"앞 절차의 L0 재전송이 유량 OFF 를 되돌림(간격 {gap})"
+    assert r.sim.on[0] is False, f"앞 절차의 L0 재전송이 유량 OFF 를 되돌림({how}, 간격 {gap})"
     r.done()
 
 
