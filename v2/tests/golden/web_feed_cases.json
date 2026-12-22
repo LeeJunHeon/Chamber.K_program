@@ -1,10 +1,10 @@
 {
- "exportVersion": 29,
- "bundleHash": "2652c8ae4d8c1c61c83ecfb47544f2d0192ddce1b155e76ff03b23b672b1a748",
+ "exportVersion": 30,
+ "bundleHash": "3560f5cfd46a037d386c954e6b9a96049824aec801f14a7e6242a545e1d7987d",
  "bundle": {
-  "version": 29,
-  "hash": "2652c8ae4d8c1c61c83ecfb47544f2d0192ddce1b155e76ff03b23b672b1a748",
-  "paramSchemaHash": "901731a6a7914a23881ec4af4268b8fe88d527302d5a5f9f005f65af1c6ea75a",
+  "version": 30,
+  "hash": "3560f5cfd46a037d386c954e6b9a96049824aec801f14a7e6242a545e1d7987d",
+  "paramSchemaHash": "217be38f841ff58169c45794c5538a07f99b849685b82016ba9394e49b5ee9ff",
   "configVersion": null,
   "overriddenKeys": [],
   "params": [
@@ -645,6 +645,12 @@
     "desc": "명령 없이 바뀐 코일·센서를 첫 변화부터 이 시간 동안 모아 경고 하나로 냅니다. 센서 변화를 앞에 적어 Water 꺼짐 같은 원인을 먼저 보입니다."
    },
    {
+    "key": "ALL_STOP_RESEND_SEC",
+    "group": "plc",
+    "label": "ALL STOP 펌프·밸브 다시 끄기 한도",
+    "desc": "PLC 통신이 끊겨 ALL STOP 의 펌프·MV·Vent·Door 끄기가 닿지 않았을 때, 끄기를 낸 뒤 이 시간 안에 통신이 돌아오면 다시 끕니다. 넘으면 끄지 않고 알립니다."
+   },
+   {
     "key": "BLACKBOX_SECONDS",
     "group": "plc",
     "label": "PLC 블랙박스 길이",
@@ -714,13 +720,13 @@
     "key": "DC_MAX_VOLTAGE",
     "group": "dc",
     "label": "DC 전압 상한",
-    "desc": "DC 출력을 켤 때 장비에 주는 전압 상한으로, 장비 정격 이하로 둡니다. 'DC 연결 때 OVP·OCP 쓰기'를 켜면 OVP 값으로도 씁니다."
+    "desc": "DC 출력을 켤 때 장비에 주는 전압 상한으로, 장비 정격 이하로 둡니다. 'DC 장비 OVP·OCP 쓰기'를 켜면 OVP 값으로도 씁니다."
    },
    {
     "key": "DC_MAX_CURRENT",
     "group": "dc",
     "label": "DC 전류 상한",
-    "desc": "DC 전류 설정의 상한으로, 정전류 제어는 전류를 이 값 위로 올리지 않습니다. 올리는 중 이 상한에 걸린 채 목표에 미치지 않으면 'DC 상한 정체 시 유지로 넘김' 시간 뒤 유지 단계로 넘어가며, 'DC 연결 때 OVP·OCP 쓰기'를 켜면 OCP 값으로도 씁니다."
+    "desc": "DC 전류 설정의 상한으로, 정전류 제어는 전류를 이 값 위로 올리지 않습니다. 올리는 중 이 상한에 걸린 채 목표에 미치지 않으면 'DC 상한 정체 시 유지로 넘김' 시간 뒤 유지 단계로 넘어가며, 'DC 장비 OVP·OCP 쓰기'를 켜면 OCP 값으로도 씁니다."
    },
    {
     "key": "DC_MAX_POWER",
@@ -845,8 +851,8 @@
    {
     "key": "DC_SET_PROTECTION",
     "group": "dc",
-    "label": "DC 연결 때 OVP·OCP 쓰기",
-    "desc": "켜면 DC 에 연결할 때 장비의 OVP·OCP 를 'DC 전압 상한'·'DC 전류 상한'으로 쓰고 되읽어 확인합니다. 기본은 꺼짐이며, 형명과 공정의 실제 최대 전압·전류(점화 순간 포함)를 장비에서 확인한 뒤 켭니다."
+    "label": "DC 장비 OVP·OCP 쓰기",
+    "desc": "켜면 연결·설정 적용·출력 켜기 때 장비의 OVP·OCP 를 'DC 전압 상한'·'DC 전류 상한'으로 씁니다. 기본은 꺼짐이며, 형명과 공정의 실제 최대 전압·전류(점화 순간 포함)를 장비에서 확인한 뒤 켭니다."
    },
    {
     "key": "DC_OFF_RETRY_START_SEC",
@@ -1038,7 +1044,7 @@
     "key": "RFPULSE_REFP_AUTO_OFF_SEC",
     "group": "rfpulse",
     "label": "CESAR Reflected 자동 차단 시간(명령 33)",
-    "desc": "CESAR 장비 자체의 Reflected 자동 차단 시간으로, 연결할 때 장비에 쓰고 되읽어 확인합니다. PC 가 멈췄을 때를 위한 보조 차단이므로 'Reflected 초과 지속 시간'보다 길게 둡니다."
+    "desc": "CESAR 장비 자체의 Reflected 자동 차단 시간으로, 연결·설정 적용 때 장비에 쓰고 되읽어 확인합니다. PC 가 멈췄을 때를 위한 보조 차단이므로 'Reflected 초과 지속 시간'보다 길게 둡니다."
    },
    {
     "key": "RFPULSE_VERIFY_PULSE_CONFIG",
@@ -2069,7 +2075,30 @@
      "NO_HEATER_GAS",
      "HEATER_RECIPE_NO_CONFLICT"
     ],
-    "args": [],
+    "args": [
+     {
+      "name": "name",
+      "type": "str",
+      "required": false,
+      "min": null,
+      "max": null,
+      "paramMin": null,
+      "paramMax": null,
+      "enum": null,
+      "desc": "확인창에서 본 레시피 이름이다. 지금 적재한 레시피와 다르면 RECIPE_STALE"
+     },
+     {
+      "name": "updatedAt",
+      "type": "str",
+      "required": false,
+      "min": null,
+      "max": null,
+      "paramMin": null,
+      "paramMax": null,
+      "enum": null,
+      "desc": "확인창에서 본 레시피의 웹 수정 시각이다(state.recipe.updatedAt, 없으면 빈 문자열). 지금 적재한 레시피와 다르면 RECIPE_STALE"
+     }
+    ],
     "desc": "적재한 공정 레시피를 첫 행부터 차례로 시작한다. MV가 열려 있고 MV 인터락이 켜져 있어야 하며, 히터 가스 유지 중이거나 히터 레시피가 도는데 레시피에 히터 행이 있으면 거부된다.",
     "v1": "RECIPE_PROCESS_START",
     "benchOk": false,
@@ -2578,6 +2607,17 @@
        "local"
       ],
       "desc": "비우면 경로(web·hmi → local)"
+     },
+     {
+      "name": "no",
+      "type": "str",
+      "required": false,
+      "min": null,
+      "max": null,
+      "paramMin": null,
+      "paramMax": null,
+      "enum": null,
+      "desc": "화면이 본 단계 번호이다. 지금 단계와 다르면 받지 않는다(ADJUST_STALE)"
      }
     ],
     "desc": "이번 공정의 그 값을 바꾼다. 지금 쓰는 블록이면 바로 바꾸고(드라이버 경로·되읽기), 아직 오지 않은 블록이면 그 블록이 새 값을 쓴다. 공정 밖이나 정지 중이면 받지 않는다(PROCESS_NOT_RUNNING, 기록 ProcEvent adjust·PROCESS_ADJUST)",
@@ -3984,6 +4024,12 @@
     "help": "다른 곳에서 순서가 바뀌었습니다. 다시 불러온 뒤 고치세요."
    },
    {
+    "code": "ADJUST_STALE",
+    "label": "화면이 본 단계와 다름",
+    "category": "reject",
+    "help": "그사이 다음 단계로 넘어갔습니다. 화면을 다시 보고 값을 바꾸세요."
+   },
+   {
     "code": "SKIP_NOT_ALLOWED",
     "label": "건너뛸 수 없는 단계",
     "category": "reject",
@@ -4054,6 +4100,18 @@
     "label": "화면이 본 레시피와 사본이 다름",
     "category": "reject",
     "help": "웹에서 레시피가 바뀌어 화면이 본 것과 장비 사본이 다릅니다. 목록을 다시 보고 고르세요."
+   },
+   {
+    "code": "RECIPE_STALE",
+    "label": "화면이 본 레시피와 다름",
+    "category": "reject",
+    "help": "확인창을 연 뒤 적재한 레시피가 바뀌었습니다. 지금 레시피를 확인하고 다시 시작하세요."
+   },
+   {
+    "code": "START_CANCELLED",
+    "label": "정지 명령이 와 시작 취소",
+    "category": "reject",
+    "help": "시작을 처리하는 동안 정지 명령이 와서 시작하지 않았습니다. 필요하면 다시 시작하세요."
    },
    {
     "code": "MANUAL_BLOCK_NOT_ALLOWED",
@@ -4162,6 +4220,12 @@
     "label": "RF Pulse 시작 실패",
     "category": "abort",
     "help": "RF Pulse 가 켜지지 않아 공정을 멈췄습니다."
+   },
+   {
+    "code": "DC_START_FAILED",
+    "label": "DC Power 켜기 실패",
+    "category": "abort",
+    "help": "DC Power 켜기 순서가 통신 오류로 끝나지 않아 DC 를 끄고 공정을 멈췄습니다."
    },
    {
     "code": "RFP_FORWARD_DEVIATION",
@@ -4732,6 +4796,102 @@
     "label": "PLC 센서 바뀜",
     "category": "info",
     "help": "PLC 센서 입력이 바뀌었습니다(기록용)."
+   },
+   {
+    "code": "OUTPUT_OFF_PENDING",
+    "label": "끄기 확인 기다림",
+    "category": "info",
+    "help": "PLC 통신이 끊겨 끄기를 확인하지 못한 출력이 있습니다. 통신이 돌아오면 자동으로 끕니다."
+   },
+   {
+    "code": "OUTPUT_OFF_APPLIED",
+    "label": "기다리던 끄기 확인",
+    "category": "info",
+    "help": "통신이 돌아와 기다리던 출력 끄기를 확인했습니다."
+   },
+   {
+    "code": "OUTPUT_OFF_EXPIRED",
+    "label": "펌프·밸브 다시 끄기 시간 넘김",
+    "category": "info",
+    "help": "끄기를 낸 뒤 정한 시간 안에 통신이 돌아오지 않아 펌프·밸브를 그대로 두었습니다. 상태를 확인하세요."
+   },
+   {
+    "code": "OUTPUT_OFF_UNCONFIRMED",
+    "label": "꺼짐 확인 전인 공정 출력 있음",
+    "category": "reject",
+    "help": "꺼짐을 확인하지 못한 셔터·밸브·RF·히터가 있어 시작하지 않습니다. PLC 통신을 확인하세요."
+   },
+   {
+    "code": "MFC_OFF_PENDING",
+    "label": "MFC 끄기·배기 연결 뒤 적용",
+    "category": "info",
+    "help": "MFC 통신이 오래 끊겨 유량 끄기·배기를 못 보냈습니다. 연결되면 바로 다시 보냅니다."
+   },
+   {
+    "code": "RESUME_SHUTTER_NOT_OPEN",
+    "label": "재개 때 셔터가 안 열림",
+    "category": "info",
+    "help": "Main 셔터가 열리지 않아 재개하지 않았습니다. 셔터를 확인하고 다시 재개하세요."
+   },
+   {
+    "code": "PAUSE_SHUTTER_NOT_CLOSED",
+    "label": "일시정지 중 셔터 열림",
+    "category": "info",
+    "help": "일시정지 중인데 Main 셔터가 열려 있습니다. 셔터를 확인하세요."
+   },
+   {
+    "code": "SHUTTER_CLOSED_IN_MAIN",
+    "label": "증착 중 셔터 닫힘",
+    "category": "info",
+    "help": "증착 중에 Main 셔터가 닫혀 있었습니다. 닫혀 있던 시간은 공정 기록에 남습니다."
+   },
+   {
+    "code": "HEATER_RUN_WRITE_FAILED",
+    "label": "히터 켜기 쓰기 실패",
+    "category": "abort",
+    "help": "공정이 히터를 켜는 쓰기가 두 번 실패해 공정을 멈췄습니다. PLC 통신을 확인하세요."
+   },
+   {
+    "code": "HEATER_GAS_CANCELLED",
+    "label": "히터 가스 준비 취소",
+    "category": "info",
+    "help": "정지 명령이 가스를 끊어 히터 가스 준비를 취소했습니다. 히터는 켜지 않습니다."
+   },
+   {
+    "code": "HEATER_REG_MISMATCH",
+    "label": "히터 설정값이 PLC 와 다름",
+    "category": "info",
+    "help": "히터 설정값을 다시 써도 PLC 에서 읽은 값이 다릅니다. PLC 를 확인하세요."
+   },
+   {
+    "code": "COMMAND_WRITE_FAILED",
+    "label": "조작이 장비에 전달되지 않음",
+    "category": "info",
+    "help": "누른 조작이나 적용한 설정이 장비에 가지 않았습니다. 상태를 보고 필요하면 다시 조작하세요."
+   },
+   {
+    "code": "CLOCK_CHANGED",
+    "label": "노트북 시계 바뀜",
+    "category": "info",
+    "help": "노트북 시계가 한 번에 1초 넘게 바뀌었습니다. 공정과 1초 처리는 그대로 이어집니다."
+   },
+   {
+    "code": "NAS_COPY_FAILED",
+    "label": "NAS 복사 실패",
+    "category": "info",
+    "help": "기록 파일을 NAS 로 복사하지 못하고 있습니다. 노트북 기록은 그대로 남아 있습니다."
+   },
+   {
+    "code": "NAS_COPY_RECOVERED",
+    "label": "NAS 복사 복구",
+    "category": "info",
+    "help": "기록 파일을 다시 NAS 로 복사합니다. 밀린 파일도 이어서 복사합니다."
+   },
+   {
+    "code": "CONFIG_FALLBACK",
+    "label": "이전 설정으로 시작",
+    "category": "info",
+    "help": "마지막 설정 파일을 읽지 못해 이전 설정으로 시작했습니다. 확인하고 다시 적용하세요."
    },
    {
     "code": "MANUAL_BLOCK",
@@ -7351,7 +7511,7 @@
      "act": "IG_FILAMENT_OFF",
      "args": {},
      "timeoutParam": null,
-     "must": false,
+     "must": true,
      "when": "필라멘트 켜져 있으면",
      "desc": "이온 게이지 필라멘트 OFF",
      "nowait": false,
@@ -8221,6 +8381,34 @@
    },
    {
     "source": "heater",
+    "kind": "run",
+    "label": "히터 RUN 쓰기",
+    "level": "main",
+    "desc": "공정이 히터를 켜는 쓰기가 실패했습니다. 통신이 되면 한 번 더 쓰고, 그래도 안 되면 공정을 멈춥니다."
+   },
+   {
+    "source": "plc",
+    "kind": "heater_reg_rewrite",
+    "label": "히터 설정값 다시 씀",
+    "level": "detail",
+    "desc": "히터 설정값을 PLC 에서 다시 읽으니 보낸 값과 달라 한 번 더 썼습니다."
+   },
+   {
+    "source": "plc",
+    "kind": "heater_reg_mismatch",
+    "label": "히터 설정값 다름",
+    "level": "main",
+    "desc": "히터 설정값을 다시 써도 PLC 에서 읽은 값이 다릅니다. PLC 를 확인하세요."
+   },
+   {
+    "source": "plc",
+    "kind": "heater_reg_ok",
+    "label": "히터 설정값 다시 같음",
+    "level": "detail",
+    "desc": "다르던 히터 설정값이 보낸 값과 다시 같아졌습니다."
+   },
+   {
+    "source": "heater",
     "kind": "recipe_step",
     "label": "히터 레시피 단계",
     "level": "main",
@@ -8542,6 +8730,62 @@
     "desc": "PLC 값 변화를 비교하다 오류가 났습니다. 제어는 그대로입니다."
    },
    {
+    "source": "plc",
+    "kind": "output_off_pending",
+    "label": "끄기 확인 기다림",
+    "level": "main",
+    "desc": "PLC 통신이 끊겨 끄기를 확인하지 못한 출력이 있습니다. 통신이 돌아오면 자동으로 끕니다."
+   },
+   {
+    "source": "plc",
+    "kind": "output_off_applied",
+    "label": "기다리던 끄기 확인",
+    "level": "main",
+    "desc": "통신이 돌아와 기다리던 출력 끄기를 확인했습니다."
+   },
+   {
+    "source": "plc",
+    "kind": "output_off_expired",
+    "label": "다시 끄기 시간 넘김",
+    "level": "main",
+    "desc": "끄기를 낸 뒤 정한 시간 안에 통신이 돌아오지 않아 펌프·밸브를 그대로 두었습니다."
+   },
+   {
+    "source": "plc",
+    "kind": "write_dropped",
+    "label": "늦은 켜기 버림",
+    "level": "detail",
+    "desc": "끄기를 낸 뒤 늦게 실행된 켜기 쓰기를 버렸습니다. 꺼진 출력이 다시 켜지지 않게 한 것입니다."
+   },
+   {
+    "source": "ig",
+    "kind": "filament_dropped",
+    "label": "늦은 Filament 명령 버림",
+    "level": "detail",
+    "desc": "뒤에 다른 Filament 요청이 나와 앞선 명령을 보내지 않았습니다."
+   },
+   {
+    "source": "ig",
+    "kind": "filament_off_kept",
+    "label": "Filament 다시 끄기 확인",
+    "level": "main",
+    "desc": "꺼짐이 읽힐 때까지 다시 보낸 Filament 끄기가 확인되었습니다."
+   },
+   {
+    "source": "mfc",
+    "kind": "off_pending",
+    "label": "MFC 끄기 연결 뒤 적용",
+    "level": "main",
+    "desc": "MFC 통신이 오래 끊겨 유량 끄기·배기를 못 보냈습니다. 연결되면 바로 다시 보냅니다."
+   },
+   {
+    "source": "mfc",
+    "kind": "off_resumed",
+    "label": "MFC 끄기 다시 보냄",
+    "level": "main",
+    "desc": "다시 연결된 MFC 에 미뤄 둔 유량 끄기·배기를 보냈습니다."
+   },
+   {
     "source": "app",
     "kind": "recorder_failed",
     "label": "기록 저장 실패",
@@ -8554,6 +8798,41 @@
     "label": "기록 저장 복구",
     "level": "main",
     "desc": "노트북 기록 파일에 다시 저장합니다. 실패한 동안의 기록은 빠져 있습니다."
+   },
+   {
+    "source": "app",
+    "kind": "command_write_failed",
+    "label": "조작이 장비에 전달되지 않음",
+    "level": "main",
+    "desc": "누른 조작이나 적용한 설정의 쓰기가 실패했습니다. 상태를 보고 필요하면 다시 조작하세요."
+   },
+   {
+    "source": "app",
+    "kind": "clock_changed",
+    "label": "노트북 시계 바뀜",
+    "level": "main",
+    "desc": "노트북 시계가 한 번에 1초 넘게 바뀌었습니다. 공정과 1초 처리는 그대로이고, 기록 시각은 겹치지 않게 이어 적습니다."
+   },
+   {
+    "source": "app",
+    "kind": "nas_copy_failed",
+    "label": "NAS 복사 실패",
+    "level": "main",
+    "desc": "기록 파일을 NAS 로 복사하지 못하고 있습니다. 노트북 기록은 그대로이니 NAS 와 네트워크를 확인하세요."
+   },
+   {
+    "source": "app",
+    "kind": "nas_copy_recovered",
+    "label": "NAS 복사 복구",
+    "level": "main",
+    "desc": "기록 파일을 다시 NAS 로 복사합니다. 밀린 파일도 이어서 복사합니다."
+   },
+   {
+    "source": "app",
+    "kind": "config_fallback",
+    "label": "이전 설정으로 시작",
+    "level": "main",
+    "desc": "마지막으로 적용한 설정 파일을 읽지 못해 이전 설정으로 시작했습니다. 설정을 확인하고 다시 적용하세요."
    },
    {
     "source": "process",
@@ -11536,13 +11815,13 @@
      "type": "hello",
      "data": {
       "equipment": "CHK2",
-      "instance": "792ccb811ef34aa890ab5dec7ec6a3e3",
+      "instance": "68bb624cca9b47efbffebdc51670c885",
       "program": "chk-v2",
       "version": "unknown",
       "runMode": "prod",
-      "schemaHash": "901731a6a7914a23881ec4af4268b8fe88d527302d5a5f9f005f65af1c6ea75a",
+      "schemaHash": "217be38f841ff58169c45794c5538a07f99b849685b82016ba9394e49b5ee9ff",
       "configVersion": 0,
-      "webSchemaHash": "2652c8ae4d8c1c61c83ecfb47544f2d0192ddce1b155e76ff03b23b672b1a748",
+      "webSchemaHash": "3560f5cfd46a037d386c954e6b9a96049824aec801f14a7e6242a545e1d7987d",
       "overriddenKeys": [],
       "snapshotColumns": [
        "ts",
@@ -11822,7 +12101,7 @@
       "level": "info",
       "code": "MARKER_WRITTEN",
       "ruleId": null,
-      "message": "D00060=0xCFA9",
+      "message": "D00060=0xC959",
       "context": {
        "source": "plc",
        "kind": "marker_written",
@@ -11976,13 +12255,13 @@
      "type": "hello",
      "data": {
       "equipment": "CHK2",
-      "instance": "471006c080e84e3eabc2c95512170434",
+      "instance": "6fba7838c10449c680d85848267feb1c",
       "program": "chk-v2",
       "version": "unknown",
       "runMode": "prod",
-      "schemaHash": "901731a6a7914a23881ec4af4268b8fe88d527302d5a5f9f005f65af1c6ea75a",
+      "schemaHash": "217be38f841ff58169c45794c5538a07f99b849685b82016ba9394e49b5ee9ff",
       "configVersion": 0,
-      "webSchemaHash": "2652c8ae4d8c1c61c83ecfb47544f2d0192ddce1b155e76ff03b23b672b1a748",
+      "webSchemaHash": "3560f5cfd46a037d386c954e6b9a96049824aec801f14a7e6242a545e1d7987d",
       "overriddenKeys": [],
       "snapshotColumns": [
        "ts",
@@ -12262,7 +12541,7 @@
       "level": "info",
       "code": "MARKER_WRITTEN",
       "ruleId": null,
-      "message": "D00060=0x958D",
+      "message": "D00060=0x491A",
       "context": {
        "source": "plc",
        "kind": "marker_written",
@@ -12371,7 +12650,7 @@
     {
      "type": "run_start",
      "data": {
-      "runId": "2f80b651e6cd",
+      "runId": "e363cb9fa795",
       "recipeName": null,
       "by": "web",
       "name": "Ti 증착",
@@ -12884,7 +13163,7 @@
         "index": 1,
         "total": 12,
         "t": 1760000005.3425,
-        "run_id": "2f80b651e6cd"
+        "run_id": "e363cb9fa795"
        }
       }
      }
@@ -12974,7 +13253,7 @@
         "total": 12,
         "elapsed_s": 3.0,
         "t": 1760000008.3425,
-        "run_id": "2f80b651e6cd"
+        "run_id": "e363cb9fa795"
        }
       }
      }
@@ -13003,7 +13282,7 @@
         "index": 2,
         "total": 12,
         "t": 1760000008.3425,
-        "run_id": "2f80b651e6cd"
+        "run_id": "e363cb9fa795"
        }
       }
      }
@@ -13109,7 +13388,7 @@
         "total": 12,
         "elapsed_s": 7.0,
         "t": 1760000015.3425,
-        "run_id": "2f80b651e6cd"
+        "run_id": "e363cb9fa795"
        }
       }
      }
@@ -13141,7 +13420,7 @@
         "index": 3,
         "total": 12,
         "t": 1760000015.3425,
-        "run_id": "2f80b651e6cd"
+        "run_id": "e363cb9fa795"
        }
       }
      }
@@ -13316,7 +13595,7 @@
         "total": 12,
         "elapsed_s": 7.0,
         "t": 1760000022.3425,
-        "run_id": "2f80b651e6cd"
+        "run_id": "e363cb9fa795"
        }
       }
      }
@@ -13352,7 +13631,7 @@
         "index": 4,
         "total": 12,
         "t": 1760000022.3425,
-        "run_id": "2f80b651e6cd"
+        "run_id": "e363cb9fa795"
        }
       }
      }
@@ -13437,7 +13716,7 @@
         "total": 12,
         "elapsed_s": 1.0,
         "t": 1760000023.3414583,
-        "run_id": "2f80b651e6cd"
+        "run_id": "e363cb9fa795"
        }
       }
      }
@@ -13466,7 +13745,7 @@
         "index": 5,
         "total": 12,
         "t": 1760000023.3414583,
-        "run_id": "2f80b651e6cd"
+        "run_id": "e363cb9fa795"
        }
       }
      }
@@ -13512,7 +13791,7 @@
         "total": 12,
         "elapsed_s": 6.0,
         "t": 1760000029.3404167,
-        "run_id": "2f80b651e6cd"
+        "run_id": "e363cb9fa795"
        }
       }
      }
@@ -13543,7 +13822,7 @@
         "index": 6,
         "total": 12,
         "t": 1760000029.3404167,
-        "run_id": "2f80b651e6cd"
+        "run_id": "e363cb9fa795"
        }
       }
      }
@@ -13633,7 +13912,7 @@
         "total": 12,
         "elapsed_s": 1.0,
         "t": 1760000030.3404167,
-        "run_id": "2f80b651e6cd"
+        "run_id": "e363cb9fa795"
        }
       }
      }
@@ -13667,7 +13946,7 @@
         "index": 7,
         "total": 12,
         "t": 1760000030.3404167,
-        "run_id": "2f80b651e6cd"
+        "run_id": "e363cb9fa795"
        }
       }
      }
@@ -13782,7 +14061,7 @@
         "total": 12,
         "elapsed_s": 18.0,
         "t": 1760000048.3404167,
-        "run_id": "2f80b651e6cd"
+        "run_id": "e363cb9fa795"
        }
       }
      }
@@ -13818,7 +14097,7 @@
         "index": 8,
         "total": 12,
         "t": 1760000048.3404167,
-        "run_id": "2f80b651e6cd"
+        "run_id": "e363cb9fa795"
        }
       }
      }
@@ -13959,7 +14238,7 @@
         "total": 12,
         "elapsed_s": 21.0,
         "t": 1760000069.3414583,
-        "run_id": "2f80b651e6cd"
+        "run_id": "e363cb9fa795"
        }
       }
      }
@@ -13995,7 +14274,7 @@
         "index": 9,
         "total": 12,
         "t": 1760000069.3414583,
-        "run_id": "2f80b651e6cd"
+        "run_id": "e363cb9fa795"
        }
       }
      }
@@ -14136,7 +14415,7 @@
         "total": 12,
         "elapsed_s": 24.0,
         "t": 1760000093.3414583,
-        "run_id": "2f80b651e6cd"
+        "run_id": "e363cb9fa795"
        }
       }
      }
@@ -14167,7 +14446,7 @@
         "index": 10,
         "total": 12,
         "t": 1760000093.3414583,
-        "run_id": "2f80b651e6cd"
+        "run_id": "e363cb9fa795"
        }
       }
      }
@@ -14233,7 +14512,7 @@
         "total": 12,
         "elapsed_s": 6.0,
         "t": 1760000099.3414583,
-        "run_id": "2f80b651e6cd"
+        "run_id": "e363cb9fa795"
        }
       }
      }
@@ -14263,7 +14542,7 @@
         "index": 11,
         "total": 12,
         "t": 1760000099.3414583,
-        "run_id": "2f80b651e6cd"
+        "run_id": "e363cb9fa795"
        }
       }
      }
@@ -14366,7 +14645,7 @@
         "total": 12,
         "elapsed_s": 13.0,
         "t": 1760000112.3414583,
-        "run_id": "2f80b651e6cd"
+        "run_id": "e363cb9fa795"
        }
       }
      }
@@ -14394,7 +14673,7 @@
         "index": 12,
         "total": 12,
         "t": 1760000112.3414583,
-        "run_id": "2f80b651e6cd"
+        "run_id": "e363cb9fa795"
        }
       }
      }
@@ -14719,7 +14998,7 @@
         "total": 12,
         "elapsed_s": 5.5,
         "t": 1760000117.8260555,
-        "run_id": "2f80b651e6cd"
+        "run_id": "e363cb9fa795"
        }
       }
      }
@@ -14727,7 +15006,7 @@
     {
      "type": "run_end",
      "data": {
-      "runId": "2f80b651e6cd",
+      "runId": "e363cb9fa795",
       "result": "done",
       "reasonCode": null,
       "summary": {
@@ -14857,7 +15136,8 @@
        "revision": 1,
        "skips": 0,
        "pauses": 0,
-       "pausedSec": 0.0
+       "pausedSec": 0.0,
+       "shutterClosedSec": 0.0
       }
      }
     },
@@ -14952,13 +15232,13 @@
      "type": "hello",
      "data": {
       "equipment": "CHK2",
-      "instance": "ee70154df4054f54b2334c7bbeca44b2",
+      "instance": "dfef2ceac17243b98ee74cb2a74b6be2",
       "program": "chk-v2",
       "version": "unknown",
       "runMode": "prod",
-      "schemaHash": "901731a6a7914a23881ec4af4268b8fe88d527302d5a5f9f005f65af1c6ea75a",
+      "schemaHash": "217be38f841ff58169c45794c5538a07f99b849685b82016ba9394e49b5ee9ff",
       "configVersion": 0,
-      "webSchemaHash": "2652c8ae4d8c1c61c83ecfb47544f2d0192ddce1b155e76ff03b23b672b1a748",
+      "webSchemaHash": "3560f5cfd46a037d386c954e6b9a96049824aec801f14a7e6242a545e1d7987d",
       "overriddenKeys": [],
       "snapshotColumns": [
        "ts",
@@ -15238,7 +15518,7 @@
       "level": "info",
       "code": "MARKER_WRITTEN",
       "ruleId": null,
-      "message": "D00060=0xF33E",
+      "message": "D00060=0x81E9",
       "context": {
        "source": "plc",
        "kind": "marker_written",
@@ -15347,7 +15627,7 @@
     {
      "type": "run_start",
      "data": {
-      "runId": "89b061337f89",
+      "runId": "de21981ab37c",
       "recipeName": null,
       "by": "web",
       "name": "Ti 증착",
@@ -15860,7 +16140,7 @@
         "index": 1,
         "total": 12,
         "t": 1760000005.3425,
-        "run_id": "89b061337f89"
+        "run_id": "de21981ab37c"
        }
       }
      }
@@ -15950,7 +16230,7 @@
         "total": 12,
         "elapsed_s": 3.0,
         "t": 1760000008.3425,
-        "run_id": "89b061337f89"
+        "run_id": "de21981ab37c"
        }
       }
      }
@@ -15979,7 +16259,7 @@
         "index": 2,
         "total": 12,
         "t": 1760000008.3425,
-        "run_id": "89b061337f89"
+        "run_id": "de21981ab37c"
        }
       }
      }
@@ -16085,7 +16365,7 @@
         "total": 12,
         "elapsed_s": 7.0,
         "t": 1760000015.3425,
-        "run_id": "89b061337f89"
+        "run_id": "de21981ab37c"
        }
       }
      }
@@ -16117,7 +16397,7 @@
         "index": 3,
         "total": 12,
         "t": 1760000015.3425,
-        "run_id": "89b061337f89"
+        "run_id": "de21981ab37c"
        }
       }
      }
@@ -16292,7 +16572,7 @@
         "total": 12,
         "elapsed_s": 7.0,
         "t": 1760000022.3425,
-        "run_id": "89b061337f89"
+        "run_id": "de21981ab37c"
        }
       }
      }
@@ -16328,7 +16608,7 @@
         "index": 4,
         "total": 12,
         "t": 1760000022.3425,
-        "run_id": "89b061337f89"
+        "run_id": "de21981ab37c"
        }
       }
      }
@@ -16413,7 +16693,7 @@
         "total": 12,
         "elapsed_s": 1.0,
         "t": 1760000023.3414583,
-        "run_id": "89b061337f89"
+        "run_id": "de21981ab37c"
        }
       }
      }
@@ -16442,7 +16722,7 @@
         "index": 5,
         "total": 12,
         "t": 1760000023.3414583,
-        "run_id": "89b061337f89"
+        "run_id": "de21981ab37c"
        }
       }
      }
@@ -16770,7 +17050,7 @@
         "total": 12,
         "elapsed_s": 9.3,
         "t": 1760000032.6760557,
-        "run_id": "89b061337f89"
+        "run_id": "de21981ab37c"
        }
       }
      }
@@ -16778,7 +17058,7 @@
     {
      "type": "run_end",
      "data": {
-      "runId": "89b061337f89",
+      "runId": "de21981ab37c",
       "result": "aborted",
       "reasonCode": "USER_STOP",
       "summary": {
@@ -16838,7 +17118,8 @@
        "revision": 1,
        "skips": 0,
        "pauses": 0,
-       "pausedSec": 0.0
+       "pausedSec": 0.0,
+       "shutterClosedSec": 0.0
       }
      }
     },
@@ -16926,13 +17207,13 @@
      "type": "hello",
      "data": {
       "equipment": "CHK2",
-      "instance": "2b8a7a4546f14bf0be0a1c88ed07c913",
+      "instance": "8c4e3554ea974411896bb427b14dfda8",
       "program": "chk-v2",
       "version": "unknown",
       "runMode": "prod",
-      "schemaHash": "901731a6a7914a23881ec4af4268b8fe88d527302d5a5f9f005f65af1c6ea75a",
+      "schemaHash": "217be38f841ff58169c45794c5538a07f99b849685b82016ba9394e49b5ee9ff",
       "configVersion": 0,
-      "webSchemaHash": "2652c8ae4d8c1c61c83ecfb47544f2d0192ddce1b155e76ff03b23b672b1a748",
+      "webSchemaHash": "3560f5cfd46a037d386c954e6b9a96049824aec801f14a7e6242a545e1d7987d",
       "overriddenKeys": [],
       "snapshotColumns": [
        "ts",
@@ -17144,7 +17425,7 @@
       "ruleId": null,
       "message": "",
       "context": {
-       "source": "dc",
+       "source": "mfc",
        "kind": "connected",
        "data": null
       }
@@ -17158,7 +17439,7 @@
       "ruleId": null,
       "message": "",
       "context": {
-       "source": "mfc",
+       "source": "dc",
        "kind": "connected",
        "data": null
       }
@@ -17212,7 +17493,7 @@
       "level": "info",
       "code": "MARKER_WRITTEN",
       "ruleId": null,
-      "message": "D00060=0xAA65",
+      "message": "D00060=0xEB77",
       "context": {
        "source": "plc",
        "kind": "marker_written",
@@ -17321,7 +17602,7 @@
     {
      "type": "run_start",
      "data": {
-      "runId": "9bcb8e236ee2",
+      "runId": "59af7397ebc5",
       "recipeName": null,
       "by": "web",
       "name": "Ti 증착",
@@ -17834,7 +18115,7 @@
         "index": 1,
         "total": 12,
         "t": 1760000005.3425,
-        "run_id": "9bcb8e236ee2"
+        "run_id": "59af7397ebc5"
        }
       }
      }
@@ -17924,7 +18205,7 @@
         "total": 12,
         "elapsed_s": 3.0,
         "t": 1760000008.3425,
-        "run_id": "9bcb8e236ee2"
+        "run_id": "59af7397ebc5"
        }
       }
      }
@@ -17953,7 +18234,7 @@
         "index": 2,
         "total": 12,
         "t": 1760000008.3425,
-        "run_id": "9bcb8e236ee2"
+        "run_id": "59af7397ebc5"
        }
       }
      }
@@ -18059,7 +18340,7 @@
         "total": 12,
         "elapsed_s": 7.0,
         "t": 1760000015.3425,
-        "run_id": "9bcb8e236ee2"
+        "run_id": "59af7397ebc5"
        }
       }
      }
@@ -18091,7 +18372,7 @@
         "index": 3,
         "total": 12,
         "t": 1760000015.3425,
-        "run_id": "9bcb8e236ee2"
+        "run_id": "59af7397ebc5"
        }
       }
      }
@@ -18266,7 +18547,7 @@
         "total": 12,
         "elapsed_s": 7.0,
         "t": 1760000022.3425,
-        "run_id": "9bcb8e236ee2"
+        "run_id": "59af7397ebc5"
        }
       }
      }
@@ -18302,7 +18583,7 @@
         "index": 4,
         "total": 12,
         "t": 1760000022.3425,
-        "run_id": "9bcb8e236ee2"
+        "run_id": "59af7397ebc5"
        }
       }
      }
@@ -18387,7 +18668,7 @@
         "total": 12,
         "elapsed_s": 1.0,
         "t": 1760000023.3414583,
-        "run_id": "9bcb8e236ee2"
+        "run_id": "59af7397ebc5"
        }
       }
      }
@@ -18416,7 +18697,7 @@
         "index": 5,
         "total": 12,
         "t": 1760000023.3414583,
-        "run_id": "9bcb8e236ee2"
+        "run_id": "59af7397ebc5"
        }
       }
      }
@@ -18784,7 +19065,7 @@
         "total": 12,
         "elapsed_s": 10.3,
         "t": 1760000033.6760557,
-        "run_id": "9bcb8e236ee2"
+        "run_id": "59af7397ebc5"
        }
       }
      }
@@ -18792,7 +19073,7 @@
     {
      "type": "run_end",
      "data": {
-      "runId": "9bcb8e236ee2",
+      "runId": "59af7397ebc5",
       "result": "error",
       "reasonCode": "MV_INTERLOCK_LOST",
       "summary": {
@@ -18852,7 +19133,8 @@
        "revision": 1,
        "skips": 0,
        "pauses": 0,
-       "pausedSec": 0.0
+       "pausedSec": 0.0,
+       "shutterClosedSec": 0.0
       }
      }
     },
@@ -18929,6 +19211,20 @@
        "data": null
       }
      }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "PARAMS_READ",
+      "ruleId": null,
+      "message": "컨트롤러 값을 읽었습니다(공정 끝) · 32/35개 · 못 읽음 R75, R37, R38",
+      "context": {
+       "source": "mfc",
+       "kind": "params_read",
+       "data": null
+      }
+     }
     }
    ]
   },
@@ -18940,13 +19236,13 @@
      "type": "hello",
      "data": {
       "equipment": "CHK2",
-      "instance": "1cfc7c01c5a44d9ca07e713024cab4ce",
+      "instance": "ce027137fd5943f2917b95d95326cac8",
       "program": "chk-v2",
       "version": "unknown",
       "runMode": "prod",
-      "schemaHash": "901731a6a7914a23881ec4af4268b8fe88d527302d5a5f9f005f65af1c6ea75a",
+      "schemaHash": "217be38f841ff58169c45794c5538a07f99b849685b82016ba9394e49b5ee9ff",
       "configVersion": 0,
-      "webSchemaHash": "2652c8ae4d8c1c61c83ecfb47544f2d0192ddce1b155e76ff03b23b672b1a748",
+      "webSchemaHash": "3560f5cfd46a037d386c954e6b9a96049824aec801f14a7e6242a545e1d7987d",
       "overriddenKeys": [],
       "snapshotColumns": [
        "ts",
@@ -19226,7 +19522,7 @@
       "level": "info",
       "code": "MARKER_WRITTEN",
       "ruleId": null,
-      "message": "D00060=0x56B8",
+      "message": "D00060=0x9F00",
       "context": {
        "source": "plc",
        "kind": "marker_written",
@@ -19354,13 +19650,13 @@
      "type": "hello",
      "data": {
       "equipment": "CHK2",
-      "instance": "00e3bc7c1dba437fad1b14a779de549a",
+      "instance": "5cd2808188b14f02a39f1d16958db65f",
       "program": "chk-v2",
       "version": "unknown",
       "runMode": "prod",
-      "schemaHash": "901731a6a7914a23881ec4af4268b8fe88d527302d5a5f9f005f65af1c6ea75a",
+      "schemaHash": "217be38f841ff58169c45794c5538a07f99b849685b82016ba9394e49b5ee9ff",
       "configVersion": 0,
-      "webSchemaHash": "2652c8ae4d8c1c61c83ecfb47544f2d0192ddce1b155e76ff03b23b672b1a748",
+      "webSchemaHash": "3560f5cfd46a037d386c954e6b9a96049824aec801f14a7e6242a545e1d7987d",
       "overriddenKeys": [],
       "snapshotColumns": [
        "ts",
@@ -19640,7 +19936,7 @@
       "level": "info",
       "code": "MARKER_WRITTEN",
       "ruleId": null,
-      "message": "D00060=0xFBCA",
+      "message": "D00060=0x4315",
       "context": {
        "source": "plc",
        "kind": "marker_written",
@@ -19749,7 +20045,7 @@
     {
      "type": "run_start",
      "data": {
-      "runId": "dbb739165154",
+      "runId": "dde56f2c0e97",
       "recipeName": null,
       "by": "web",
       "name": "수동 조작",
@@ -19922,7 +20218,7 @@
         "index": 1,
         "total": 1,
         "t": 1760000005.3425,
-        "run_id": "dbb739165154"
+        "run_id": "dde56f2c0e97"
        }
       }
      }
@@ -20079,7 +20375,7 @@
         "total": 1,
         "elapsed_s": 14.0,
         "t": 1760000019.3425,
-        "run_id": "dbb739165154"
+        "run_id": "dde56f2c0e97"
        }
       }
      }
@@ -20109,7 +20405,7 @@
         },
         "result": "done",
         "reason": null,
-        "run_id": "dbb739165154",
+        "run_id": "dde56f2c0e97",
         "t": 1760000019.3425,
         "level": "info"
        }
@@ -20187,7 +20483,7 @@
         "index": 2,
         "total": 2,
         "t": 1760000020.0,
-        "run_id": "dbb739165154"
+        "run_id": "dde56f2c0e97"
        }
       }
      }
@@ -20289,7 +20585,7 @@
         "total": 2,
         "elapsed_s": 1.3,
         "t": 1760000021.3425,
-        "run_id": "dbb739165154"
+        "run_id": "dde56f2c0e97"
        }
       }
      }
@@ -20318,7 +20614,7 @@
         },
         "result": "done",
         "reason": null,
-        "run_id": "dbb739165154",
+        "run_id": "dde56f2c0e97",
         "t": 1760000021.3425,
         "level": "info"
        }
@@ -20356,7 +20652,7 @@
        "data": {
         "by": "local",
         "source": "local",
-        "run_id": "dbb739165154",
+        "run_id": "dde56f2c0e97",
         "t": 1760000022.0,
         "level": "info"
        }
@@ -20634,7 +20930,7 @@
     {
      "type": "run_end",
      "data": {
-      "runId": "dbb739165154",
+      "runId": "dde56f2c0e97",
       "result": "done",
       "reasonCode": "MANUAL_END",
       "summary": {
@@ -20665,6 +20961,7 @@
        "skips": 0,
        "pauses": 0,
        "pausedSec": 0.0,
+       "shutterClosedSec": 0.0,
        "manual": true,
        "endText": "수동 조작 끝"
       },
@@ -20776,13 +21073,13 @@
      "type": "hello",
      "data": {
       "equipment": "CHK2",
-      "instance": "8f691f67bee049f884a7c014f8a90a30",
+      "instance": "cd20eacea7174fd493158613d3edc4b5",
       "program": "chk-v2",
       "version": "unknown",
       "runMode": "prod",
-      "schemaHash": "901731a6a7914a23881ec4af4268b8fe88d527302d5a5f9f005f65af1c6ea75a",
+      "schemaHash": "217be38f841ff58169c45794c5538a07f99b849685b82016ba9394e49b5ee9ff",
       "configVersion": 0,
-      "webSchemaHash": "2652c8ae4d8c1c61c83ecfb47544f2d0192ddce1b155e76ff03b23b672b1a748",
+      "webSchemaHash": "3560f5cfd46a037d386c954e6b9a96049824aec801f14a7e6242a545e1d7987d",
       "overriddenKeys": [],
       "snapshotColumns": [
        "ts",
@@ -21008,7 +21305,7 @@
       "ruleId": null,
       "message": "",
       "context": {
-       "source": "ig",
+       "source": "dc",
        "kind": "connected",
        "data": null
       }
@@ -21022,7 +21319,7 @@
       "ruleId": null,
       "message": "",
       "context": {
-       "source": "dc",
+       "source": "ig",
        "kind": "connected",
        "data": null
       }
@@ -21062,7 +21359,7 @@
       "level": "info",
       "code": "MARKER_WRITTEN",
       "ruleId": null,
-      "message": "D00060=0xB4E6",
+      "message": "D00060=0xDEC0",
       "context": {
        "source": "plc",
        "kind": "marker_written",
@@ -21272,13 +21569,13 @@
      "type": "hello",
      "data": {
       "equipment": "CHK2",
-      "instance": "c90dc1895c92483bb5dffe8f5a1feac0",
+      "instance": "ad2f3fabe0b44ddea3dffbd8e4bf518b",
       "program": "chk-v2",
       "version": "unknown",
       "runMode": "prod",
-      "schemaHash": "901731a6a7914a23881ec4af4268b8fe88d527302d5a5f9f005f65af1c6ea75a",
+      "schemaHash": "217be38f841ff58169c45794c5538a07f99b849685b82016ba9394e49b5ee9ff",
       "configVersion": 0,
-      "webSchemaHash": "2652c8ae4d8c1c61c83ecfb47544f2d0192ddce1b155e76ff03b23b672b1a748",
+      "webSchemaHash": "3560f5cfd46a037d386c954e6b9a96049824aec801f14a7e6242a545e1d7987d",
       "overriddenKeys": [],
       "snapshotColumns": [
        "ts",
@@ -21558,7 +21855,7 @@
       "level": "info",
       "code": "MARKER_WRITTEN",
       "ruleId": null,
-      "message": "D00060=0xB5DF",
+      "message": "D00060=0xD048",
       "context": {
        "source": "plc",
        "kind": "marker_written",
@@ -21796,13 +22093,13 @@
      "type": "hello",
      "data": {
       "equipment": "CHK2",
-      "instance": "e563ddfc356f4c3b8155b18841429ad6",
+      "instance": "f22bc9d3a84543639638593cee4e376d",
       "program": "chk-v2",
       "version": "unknown",
       "runMode": "prod",
-      "schemaHash": "901731a6a7914a23881ec4af4268b8fe88d527302d5a5f9f005f65af1c6ea75a",
+      "schemaHash": "217be38f841ff58169c45794c5538a07f99b849685b82016ba9394e49b5ee9ff",
       "configVersion": 0,
-      "webSchemaHash": "2652c8ae4d8c1c61c83ecfb47544f2d0192ddce1b155e76ff03b23b672b1a748",
+      "webSchemaHash": "3560f5cfd46a037d386c954e6b9a96049824aec801f14a7e6242a545e1d7987d",
       "overriddenKeys": [],
       "snapshotColumns": [
        "ts",
@@ -22082,7 +22379,7 @@
       "level": "info",
       "code": "MARKER_WRITTEN",
       "ruleId": null,
-      "message": "D00060=0x7ACE",
+      "message": "D00060=0x849F",
       "context": {
        "source": "plc",
        "kind": "marker_written",
@@ -22382,13 +22679,13 @@
      "type": "hello",
      "data": {
       "equipment": "CHK2",
-      "instance": "615e55b88b8a4715a0fa734352f53180",
+      "instance": "4da2428499b6447f90550d93d8e8b3b7",
       "program": "chk-v2",
       "version": "unknown",
       "runMode": "prod",
-      "schemaHash": "901731a6a7914a23881ec4af4268b8fe88d527302d5a5f9f005f65af1c6ea75a",
+      "schemaHash": "217be38f841ff58169c45794c5538a07f99b849685b82016ba9394e49b5ee9ff",
       "configVersion": 0,
-      "webSchemaHash": "2652c8ae4d8c1c61c83ecfb47544f2d0192ddce1b155e76ff03b23b672b1a748",
+      "webSchemaHash": "3560f5cfd46a037d386c954e6b9a96049824aec801f14a7e6242a545e1d7987d",
       "overriddenKeys": [],
       "snapshotColumns": [
        "ts",
@@ -22668,7 +22965,7 @@
       "level": "info",
       "code": "MARKER_WRITTEN",
       "ruleId": null,
-      "message": "D00060=0x9E8A",
+      "message": "D00060=0x8EF7",
       "context": {
        "source": "plc",
        "kind": "marker_written",
@@ -22977,13 +23274,13 @@
      "type": "hello",
      "data": {
       "equipment": "CHK2",
-      "instance": "d76b67a087934ff7a68b1f063c130429",
+      "instance": "d371ea1ba321401cbb56735c177c79fe",
       "program": "chk-v2",
       "version": "unknown",
       "runMode": "prod",
-      "schemaHash": "901731a6a7914a23881ec4af4268b8fe88d527302d5a5f9f005f65af1c6ea75a",
+      "schemaHash": "217be38f841ff58169c45794c5538a07f99b849685b82016ba9394e49b5ee9ff",
       "configVersion": 0,
-      "webSchemaHash": "2652c8ae4d8c1c61c83ecfb47544f2d0192ddce1b155e76ff03b23b672b1a748",
+      "webSchemaHash": "3560f5cfd46a037d386c954e6b9a96049824aec801f14a7e6242a545e1d7987d",
       "overriddenKeys": [],
       "snapshotColumns": [
        "ts",
@@ -23263,7 +23560,7 @@
       "level": "info",
       "code": "MARKER_WRITTEN",
       "ruleId": null,
-      "message": "D00060=0x814E",
+      "message": "D00060=0x19E9",
       "context": {
        "source": "plc",
        "kind": "marker_written",
@@ -23372,7 +23669,7 @@
     {
      "type": "run_start",
      "data": {
-      "runId": "8e37f027e67d",
+      "runId": "09c02f1f0438",
       "recipeName": null,
       "by": "web",
       "name": "Ti 증착",
@@ -23885,7 +24182,7 @@
         "index": 1,
         "total": 12,
         "t": 1760000005.3425,
-        "run_id": "8e37f027e67d"
+        "run_id": "09c02f1f0438"
        }
       }
      }
@@ -23975,7 +24272,7 @@
         "total": 12,
         "elapsed_s": 3.0,
         "t": 1760000008.3425,
-        "run_id": "8e37f027e67d"
+        "run_id": "09c02f1f0438"
        }
       }
      }
@@ -24004,7 +24301,7 @@
         "index": 2,
         "total": 12,
         "t": 1760000008.3425,
-        "run_id": "8e37f027e67d"
+        "run_id": "09c02f1f0438"
        }
       }
      }
@@ -24110,7 +24407,7 @@
         "total": 12,
         "elapsed_s": 7.0,
         "t": 1760000015.3425,
-        "run_id": "8e37f027e67d"
+        "run_id": "09c02f1f0438"
        }
       }
      }
@@ -24142,7 +24439,7 @@
         "index": 3,
         "total": 12,
         "t": 1760000015.3425,
-        "run_id": "8e37f027e67d"
+        "run_id": "09c02f1f0438"
        }
       }
      }
@@ -24317,7 +24614,7 @@
         "total": 12,
         "elapsed_s": 7.0,
         "t": 1760000022.3425,
-        "run_id": "8e37f027e67d"
+        "run_id": "09c02f1f0438"
        }
       }
      }
@@ -24353,7 +24650,7 @@
         "index": 4,
         "total": 12,
         "t": 1760000022.3425,
-        "run_id": "8e37f027e67d"
+        "run_id": "09c02f1f0438"
        }
       }
      }
@@ -24438,7 +24735,7 @@
         "total": 12,
         "elapsed_s": 1.0,
         "t": 1760000023.3414583,
-        "run_id": "8e37f027e67d"
+        "run_id": "09c02f1f0438"
        }
       }
      }
@@ -24467,7 +24764,7 @@
         "index": 5,
         "total": 12,
         "t": 1760000023.3414583,
-        "run_id": "8e37f027e67d"
+        "run_id": "09c02f1f0438"
        }
       }
      }
@@ -24812,7 +25109,7 @@
         "total": 12,
         "elapsed_s": 9.3,
         "t": 1760000032.6425,
-        "run_id": "8e37f027e67d"
+        "run_id": "09c02f1f0438"
        }
       }
      }
@@ -24820,7 +25117,7 @@
     {
      "type": "run_end",
      "data": {
-      "runId": "8e37f027e67d",
+      "runId": "09c02f1f0438",
       "result": "error",
       "reasonCode": "ALL_STOP",
       "summary": {
@@ -24880,7 +25177,8 @@
        "revision": 1,
        "skips": 0,
        "pauses": 0,
-       "pausedSec": 0.0
+       "pausedSec": 0.0,
+       "shutterClosedSec": 0.0
       }
      }
     },
@@ -24944,13 +25242,13 @@
      "type": "hello",
      "data": {
       "equipment": "CHK2",
-      "instance": "bb1607707c6e4a00ab84c8f989339b01",
+      "instance": "6d2fab101cc441baa2d11f77341055f1",
       "program": "chk-v2",
       "version": "unknown",
       "runMode": "prod",
-      "schemaHash": "901731a6a7914a23881ec4af4268b8fe88d527302d5a5f9f005f65af1c6ea75a",
+      "schemaHash": "217be38f841ff58169c45794c5538a07f99b849685b82016ba9394e49b5ee9ff",
       "configVersion": 0,
-      "webSchemaHash": "2652c8ae4d8c1c61c83ecfb47544f2d0192ddce1b155e76ff03b23b672b1a748",
+      "webSchemaHash": "3560f5cfd46a037d386c954e6b9a96049824aec801f14a7e6242a545e1d7987d",
       "overriddenKeys": [],
       "snapshotColumns": [
        "ts",
@@ -25230,7 +25528,7 @@
       "level": "info",
       "code": "MARKER_WRITTEN",
       "ruleId": null,
-      "message": "D00060=0x86B2",
+      "message": "D00060=0x95B9",
       "context": {
        "source": "plc",
        "kind": "marker_written",
@@ -25339,7 +25637,7 @@
     {
      "type": "run_start",
      "data": {
-      "runId": "0010e67cdca6",
+      "runId": "96dc4f0ad485",
       "recipeName": null,
       "by": "web",
       "name": "Ti 증착",
@@ -25852,7 +26150,7 @@
         "index": 1,
         "total": 12,
         "t": 1760000005.3425,
-        "run_id": "0010e67cdca6"
+        "run_id": "96dc4f0ad485"
        }
       }
      }
@@ -25942,7 +26240,7 @@
         "total": 12,
         "elapsed_s": 3.0,
         "t": 1760000008.3425,
-        "run_id": "0010e67cdca6"
+        "run_id": "96dc4f0ad485"
        }
       }
      }
@@ -25971,7 +26269,7 @@
         "index": 2,
         "total": 12,
         "t": 1760000008.3425,
-        "run_id": "0010e67cdca6"
+        "run_id": "96dc4f0ad485"
        }
       }
      }
@@ -26077,7 +26375,7 @@
         "total": 12,
         "elapsed_s": 7.0,
         "t": 1760000015.3425,
-        "run_id": "0010e67cdca6"
+        "run_id": "96dc4f0ad485"
        }
       }
      }
@@ -26109,7 +26407,7 @@
         "index": 3,
         "total": 12,
         "t": 1760000015.3425,
-        "run_id": "0010e67cdca6"
+        "run_id": "96dc4f0ad485"
        }
       }
      }
@@ -26284,7 +26582,7 @@
         "total": 12,
         "elapsed_s": 7.0,
         "t": 1760000022.3425,
-        "run_id": "0010e67cdca6"
+        "run_id": "96dc4f0ad485"
        }
       }
      }
@@ -26320,7 +26618,7 @@
         "index": 4,
         "total": 12,
         "t": 1760000022.3425,
-        "run_id": "0010e67cdca6"
+        "run_id": "96dc4f0ad485"
        }
       }
      }
@@ -26405,7 +26703,7 @@
         "total": 12,
         "elapsed_s": 1.0,
         "t": 1760000023.3414583,
-        "run_id": "0010e67cdca6"
+        "run_id": "96dc4f0ad485"
        }
       }
      }
@@ -26434,7 +26732,7 @@
         "index": 5,
         "total": 12,
         "t": 1760000023.3414583,
-        "run_id": "0010e67cdca6"
+        "run_id": "96dc4f0ad485"
        }
       }
      }
@@ -26480,7 +26778,7 @@
         "total": 12,
         "elapsed_s": 6.0,
         "t": 1760000029.3404167,
-        "run_id": "0010e67cdca6"
+        "run_id": "96dc4f0ad485"
        }
       }
      }
@@ -26511,7 +26809,7 @@
         "index": 6,
         "total": 12,
         "t": 1760000029.3404167,
-        "run_id": "0010e67cdca6"
+        "run_id": "96dc4f0ad485"
        }
       }
      }
@@ -26601,7 +26899,7 @@
         "total": 12,
         "elapsed_s": 1.0,
         "t": 1760000030.3404167,
-        "run_id": "0010e67cdca6"
+        "run_id": "96dc4f0ad485"
        }
       }
      }
@@ -26635,7 +26933,7 @@
         "index": 7,
         "total": 12,
         "t": 1760000030.3404167,
-        "run_id": "0010e67cdca6"
+        "run_id": "96dc4f0ad485"
        }
       }
      }
@@ -26720,7 +27018,7 @@
         "total": 12,
         "elapsed_s": 1.7,
         "t": 1760000032.0,
-        "run_id": "0010e67cdca6"
+        "run_id": "96dc4f0ad485"
        }
       }
      }
@@ -26728,7 +27026,7 @@
     {
      "type": "run_end",
      "data": {
-      "runId": "0010e67cdca6",
+      "runId": "96dc4f0ad485",
       "result": "error",
       "reasonCode": "PROGRAM_EXIT",
       "summary": {
@@ -26808,7 +27106,8 @@
        "revision": 1,
        "skips": 0,
        "pauses": 0,
-       "pausedSec": 0.0
+       "pausedSec": 0.0,
+       "shutterClosedSec": 0.0
       }
      }
     },
@@ -26826,6 +27125,22 @@
         "from": "POWER_WAIT",
         "to": "ABORTED",
         "t": 32.0
+       }
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "MESSAGE",
+      "ruleId": null,
+      "message": "DC 켜기 순서를 끄기가 취소함",
+      "context": {
+       "source": "process",
+       "kind": "message",
+       "data": {
+        "level": "info"
        }
       }
      }
@@ -26869,6 +27184,2925 @@
        "source": "safety",
        "kind": "fired",
        "seq": null
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "n_all_stop_plc_down",
+   "covers": "PLC 통신이 끊긴 때의 ALL STOP — 꺼짐 확인 기다림·확인",
+   "envelopes": [
+    {
+     "type": "hello",
+     "data": {
+      "equipment": "CHK2",
+      "instance": "8cddcd1fe9a84d0abf111d74037ca3c7",
+      "program": "chk-v2",
+      "version": "unknown",
+      "runMode": "prod",
+      "schemaHash": "217be38f841ff58169c45794c5538a07f99b849685b82016ba9394e49b5ee9ff",
+      "configVersion": 0,
+      "webSchemaHash": "3560f5cfd46a037d386c954e6b9a96049824aec801f14a7e6242a545e1d7987d",
+      "overriddenKeys": [],
+      "snapshotColumns": [
+       "ts",
+       "seq",
+       "jitter_ms",
+       "skipped",
+       "proc.state",
+       "proc.run_id",
+       "proc.row",
+       "proc.block",
+       "proc.block_type",
+       "proc.block_label",
+       "proc.remain_s",
+       "proc.alarms",
+       "proc.paused",
+       "proc.revision",
+       "proc.manual",
+       "plc.q",
+       "plc.age_s",
+       "plc.rotary",
+       "plc.rv",
+       "plc.fv",
+       "plc.mv",
+       "plc.vent",
+       "plc.turbo",
+       "plc.door_up",
+       "plc.door_down",
+       "plc.ar_valve",
+       "plc.o2_valve",
+       "plc.ms",
+       "plc.s1",
+       "plc.s2",
+       "plc.buzz_stop",
+       "plc.mv_interlock",
+       "plc.air",
+       "plc.g1",
+       "plc.g2",
+       "plc.atm",
+       "plc.water",
+       "plc.ion_remote_on",
+       "plc.ion_run",
+       "plc.ion_lamp",
+       "plc.ion_ot",
+       "plc.marker_ok",
+       "plc.wd_counter",
+       "heater.q",
+       "heater.age_s",
+       "heater.pv",
+       "heater.pv2",
+       "heater.sv",
+       "heater.cur_sv",
+       "heater.sv_ramp",
+       "heater.sv2",
+       "heater.sv_limit",
+       "heater.ot2_limit",
+       "heater.sv2_max",
+       "heater.mv",
+       "heater.mv_limit",
+       "heater.current_est",
+       "heater.run",
+       "heater.itl",
+       "heater.fault",
+       "heater.ot",
+       "heater.tc_err",
+       "heater.wd_err",
+       "heater.pid_run",
+       "heater.pv_sel",
+       "heater.pv_sel_eff",
+       "heater.pid_err",
+       "heater.hold",
+       "heater.ctrl_mode",
+       "heater.casc_state",
+       "heater.r1",
+       "heater.bias",
+       "heater.bias_ff",
+       "heater.bias_int",
+       "heater.r1_lag",
+       "heater.tc1_ema",
+       "heater.sv2_map",
+       "rf.q",
+       "rf.age_s",
+       "rf.fwd_w",
+       "rf.ref_w",
+       "rf.dac",
+       "rf.dac_enable",
+       "rf.set_w",
+       "rf.out_on",
+       "rf.cmd_on",
+       "rf.uncommanded",
+       "mfc.q",
+       "mfc.age_s",
+       "mfc.ar_sccm",
+       "mfc.ar_sccm.q",
+       "mfc.ar_sccm.age_s",
+       "mfc.o2_sccm",
+       "mfc.o2_sccm.q",
+       "mfc.o2_sccm.age_s",
+       "mfc.pressure_mtorr",
+       "mfc.valve_pct",
+       "mfc.valve_pct.q",
+       "mfc.valve_pct.age_s",
+       "mfc.ar_set",
+       "mfc.o2_set",
+       "mfc.ar_on",
+       "mfc.o2_on",
+       "mfc.sp_active",
+       "mfc.sp_mtorr",
+       "mfc.sp_sel_mtorr",
+       "mfc.sp1_dev_mtorr",
+       "mfc.sp2_dev_mtorr",
+       "mfc.sp3_dev_mtorr",
+       "mfc.sp4_dev_mtorr",
+       "mfc.sp5_dev_mtorr",
+       "mfc.read_plan",
+       "mfc.valve_read",
+       "dc.q",
+       "dc.age_s",
+       "dc.v",
+       "dc.i",
+       "dc.p",
+       "dc.i_set",
+       "dc.out",
+       "dc.set_w",
+       "rfp.q",
+       "rfp.age_s",
+       "rfp.fwd_w",
+       "rfp.fwd_w.q",
+       "rfp.fwd_w.age_s",
+       "rfp.ref_w",
+       "rfp.out_on",
+       "rfp.out_on.q",
+       "rfp.out_on.age_s",
+       "rfp.itl_open",
+       "rfp.itl_open.q",
+       "rfp.itl_open.age_s",
+       "rfp.status_raw",
+       "rfp.status_raw.q",
+       "rfp.status_raw.age_s",
+       "rfp.set_w",
+       "rfp.freq_hz",
+       "rfp.duty_pct",
+       "rfp.read_plan",
+       "ig.q",
+       "ig.age_s",
+       "ig.ion_torr",
+       "ig.a_torr",
+       "ig.b_torr",
+       "ig.filament",
+       "ig.emission",
+       "ig.degas",
+       "ig.err_code",
+       "ig.ion_state",
+       "ig.a_state",
+       "ig.b_state"
+      ],
+      "commandKinds": [
+       "PROCESS_STOP",
+       "ALL_STOP",
+       "BUZZ_STOP",
+       "HEATER_STOP",
+       "PROCESS_START",
+       "RECIPE_LOAD",
+       "RECIPE_CLEAR",
+       "RECIPE_START",
+       "HEATER_SV",
+       "HEATER_ON",
+       "HEATER_OFF",
+       "HEATER_RESET",
+       "HEATER_GAS_RELEASE",
+       "HEATER_RECIPE_RUN",
+       "HEATER_RECIPE_STOP",
+       "HEATER_RECIPE_HOLD",
+       "HEATER_RECIPE_SKIP",
+       "PLC_BUTTON",
+       "IG_FILAMENT",
+       "PROCESS_ADJUST",
+       "PROCESS_SKIP",
+       "PROCESS_PAUSE",
+       "PROCESS_RESUME",
+       "PROCESS_EDIT",
+       "MANUAL_BLOCK",
+       "MANUAL_END"
+      ],
+      "hmiControl": "unlock",
+      "hmiRelockMin": 10,
+      "writesAllowed": true,
+      "deviceUtc": "2025-10-09T08:53:20.000Z"
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "CONNECTED",
+      "ruleId": null,
+      "message": "",
+      "context": {
+       "source": "plc",
+       "kind": "connected",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "CONNECTED",
+      "ruleId": null,
+      "message": "",
+      "context": {
+       "source": "mfc",
+       "kind": "connected",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "CONNECTED",
+      "ruleId": null,
+      "message": "",
+      "context": {
+       "source": "dc",
+       "kind": "connected",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "CONNECTED",
+      "ruleId": null,
+      "message": "",
+      "context": {
+       "source": "ig",
+       "kind": "connected",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "IDENTITY",
+      "ruleId": null,
+      "message": "ODA Technologies,EX-Series,2.1-1.0-1.6",
+      "context": {
+       "source": "dc",
+       "kind": "identity",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "HEATER_CONFIG_OK",
+      "ruleId": null,
+      "message": "히터 한계값 쓰기·되읽기 일치",
+      "context": {
+       "source": "plc",
+       "kind": "heater_config_ok",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "MARKER_WRITTEN",
+      "ruleId": null,
+      "message": "D00060=0x7F9F",
+      "context": {
+       "source": "plc",
+       "kind": "marker_written",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "IDENTITY_OK",
+      "ruleId": null,
+      "message": "F → 0",
+      "context": {
+       "source": "ig",
+       "kind": "identity_ok",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "SYST_ERR",
+      "ruleId": null,
+      "message": "+0,\"No error\"",
+      "context": {
+       "source": "dc",
+       "kind": "syst_err",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "FS",
+      "ruleId": null,
+      "message": "FS Ar 100 sccm · O2 100 sccm (R70/R71)",
+      "context": {
+       "source": "mfc",
+       "kind": "fs",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "LAST_STATE",
+      "ruleId": null,
+      "message": "FACT:LAST-STA? = DISABLE",
+      "context": {
+       "source": "dc",
+       "kind": "last_state",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "REMOTE_STATE",
+      "ruleId": null,
+      "message": "R37 'M006': X=0(매뉴얼상 Local)이지만 v1 은 원격 제어가 됨(10/20 bench). 정보로만 씀",
+      "context": {
+       "source": "mfc",
+       "kind": "remote_state",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "SCALE",
+      "ruleId": null,
+      "message": "MFC 압력 FS 1 Torr · 유량 FS 100·단위 SCCM 확인",
+      "context": {
+       "source": "mfc",
+       "kind": "scale",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "LINK_UP",
+      "ruleId": null,
+      "message": "",
+      "context": {
+       "source": "plc",
+       "kind": "link_up",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "run_start",
+     "data": {
+      "runId": "2d1f1086fb6a",
+      "recipeName": null,
+      "by": "web",
+      "name": "Ti 증착",
+      "stepNo": 1,
+      "params": {
+       "process_name": "Ti 증착",
+       "use_ar_gas": true,
+       "use_o2_gas": false,
+       "ar_flow": 20.0,
+       "o2_flow": 0.0,
+       "selected_gas": "Ar",
+       "mfc_flow": 20.0,
+       "base_pressure": 0.0,
+       "sp1_set": 5.0,
+       "dc_power": 100.0,
+       "rf_power": 0.0,
+       "shutter_delay": 0.1,
+       "process_time": 0.2,
+       "rf_offset": 6.79,
+       "rf_param": 1.0395,
+       "use_rf_pulse": false,
+       "rf_pulse_power": 0.0,
+       "rf_pulse_freq_hz": null,
+       "rf_pulse_duty": null,
+       "use_g1": true,
+       "use_g2": false,
+       "use_dc_delay": false,
+       "use_heater": false,
+       "heater_temp": 0.0,
+       "heater_ramp": 0.0,
+       "g1_target_name": "",
+       "g2_target_name": ""
+      },
+      "blocks": [
+       {
+        "no": "1",
+        "type": "pre_clean",
+        "label": "",
+        "stage": "PRE_CLEAN",
+        "params": {
+         "dc": true,
+         "rf": true,
+         "rfpulse": false,
+         "settle_sec": 1.0
+        },
+        "auto": false
+       },
+       {
+        "no": "2",
+        "type": "gas_prep",
+        "label": "",
+        "stage": "GAS_PRE",
+        "params": {
+         "ar": true,
+         "o2": false
+        },
+        "auto": false
+       },
+       {
+        "no": "3",
+        "type": "gas_intro",
+        "label": "",
+        "stage": "GAS_INTRO",
+        "params": {
+         "ar": true,
+         "ar_flow": 20.0,
+         "o2": false,
+         "o2_flow": null,
+         "zero": true
+        },
+        "auto": false
+       },
+       {
+        "no": "4",
+        "type": "pressure",
+        "label": "SP4",
+        "stage": "GAS_STABILIZE",
+        "params": {
+         "sp": 4,
+         "value": null,
+         "set": false,
+         "select": true,
+         "wait": false,
+         "tol_ratio": 0.1,
+         "stable_sec": 6.0,
+         "timeout_sec": null,
+         "on_timeout": null
+        },
+        "auto": false
+       },
+       {
+        "no": "5",
+        "type": "wait",
+        "label": "압력 안정화 대기(5초)",
+        "stage": "GAS_STABILIZE",
+        "params": {
+         "sec": 5.0,
+         "watch": null
+        },
+        "auto": false
+       },
+       {
+        "no": "6",
+        "type": "shutter",
+        "label": "Gun 셔터 열기",
+        "stage": "GUN_SHUTTER",
+        "params": {
+         "action": "open",
+         "targets": [
+          "g1"
+         ]
+        },
+        "auto": false
+       },
+       {
+        "no": "7",
+        "type": "power_on",
+        "label": "",
+        "stage": "POWER_WAIT",
+        "params": {
+         "dc_power": 100.0,
+         "rf_power": null,
+         "rfp_power": null,
+         "rfp_freq_khz": null,
+         "rfp_duty": null,
+         "wait": true,
+         "timeout_sec": null
+        },
+        "auto": false
+       },
+       {
+        "no": "8",
+        "type": "pressure",
+        "label": "Stage1(SP3)",
+        "stage": "PRESSURE_SP3",
+        "params": {
+         "sp": 3,
+         "value": 15.0,
+         "set": true,
+         "select": true,
+         "wait": true,
+         "tol_ratio": 0.1,
+         "stable_sec": 6.0,
+         "timeout_sec": null,
+         "on_timeout": null
+        },
+        "auto": false
+       },
+       {
+        "no": "9",
+        "type": "pressure",
+        "label": "Stage3(SP1=5.00)",
+        "stage": "PRESSURE_SP1",
+        "params": {
+         "sp": 1,
+         "value": 5.0,
+         "set": true,
+         "select": true,
+         "wait": true,
+         "tol_ratio": 0.1,
+         "stable_sec": 6.0,
+         "timeout_sec": null,
+         "on_timeout": null
+        },
+        "auto": false
+       },
+       {
+        "no": "10",
+        "type": "wait",
+        "label": "Shutter Delay 6s",
+        "stage": "SHUTTER_DELAY",
+        "params": {
+         "sec": 6.0,
+         "watch": {
+          "dc": true
+         }
+        },
+        "auto": false
+       },
+       {
+        "no": "11",
+        "type": "main",
+        "label": "",
+        "stage": "MAIN",
+        "params": {
+         "sec": 12.0,
+         "close": false,
+         "watch": null
+        },
+        "auto": false
+       },
+       {
+        "no": "12",
+        "type": "end_stop",
+        "label": "",
+        "stage": "STOPPING",
+        "params": {
+         "skip": null
+        },
+        "auto": false
+       }
+      ],
+      "configVersion": 0
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "STEPS",
+      "ruleId": null,
+      "message": "Ti 증착",
+      "context": {
+       "source": "process",
+       "kind": "steps",
+       "data": {
+        "steps": [
+         {
+          "action": "DC_POWER_STOP",
+          "params": null,
+          "value": null,
+          "duration_sec": null,
+          "timer_purpose": null
+         },
+         {
+          "action": "RF_POWER_STOP",
+          "params": null,
+          "value": null,
+          "duration_sec": null,
+          "timer_purpose": null
+         },
+         {
+          "action": "DELAY",
+          "params": null,
+          "value": null,
+          "duration_sec": 1,
+          "timer_purpose": null
+         },
+         {
+          "action": "MFC_CMD",
+          "params": [
+           "FLOW_OFF",
+           {
+            "channel": 1
+           }
+          ],
+          "value": null,
+          "duration_sec": null,
+          "timer_purpose": null
+         },
+         {
+          "action": "MFC_CMD",
+          "params": [
+           "VALVE_OPEN",
+           {}
+          ],
+          "value": null,
+          "duration_sec": null,
+          "timer_purpose": null
+         },
+         {
+          "action": "MFC_CMD",
+          "params": [
+           "MFC_ZEROING",
+           {
+            "channel": 1
+           }
+          ],
+          "value": null,
+          "duration_sec": null,
+          "timer_purpose": null
+         },
+         {
+          "action": "MFC_CMD",
+          "params": [
+           "PS_ZEROING",
+           {}
+          ],
+          "value": null,
+          "duration_sec": null,
+          "timer_purpose": null
+         },
+         {
+          "action": "PLC_CMD",
+          "params": [
+           "Ar_Button",
+           true
+          ],
+          "value": null,
+          "duration_sec": null,
+          "timer_purpose": null
+         },
+         {
+          "action": "MFC_CMD",
+          "params": [
+           "FLOW_SET",
+           {
+            "channel": 1,
+            "value": 20.0
+           }
+          ],
+          "value": null,
+          "duration_sec": null,
+          "timer_purpose": null
+         },
+         {
+          "action": "MFC_CMD",
+          "params": [
+           "FLOW_ON",
+           {
+            "channel": 1
+           }
+          ],
+          "value": null,
+          "duration_sec": null,
+          "timer_purpose": null
+         },
+         {
+          "action": "MFC_CMD",
+          "params": [
+           "SP4_ON",
+           {}
+          ],
+          "value": null,
+          "duration_sec": null,
+          "timer_purpose": null
+         },
+         {
+          "action": "DELAY",
+          "params": null,
+          "value": null,
+          "duration_sec": 5,
+          "timer_purpose": null
+         },
+         {
+          "action": "PLC_CMD",
+          "params": [
+           "S1_button",
+           true
+          ],
+          "value": null,
+          "duration_sec": null,
+          "timer_purpose": null
+         },
+         {
+          "action": "POWER_WAIT",
+          "params": null,
+          "value": null,
+          "duration_sec": null,
+          "timer_purpose": null
+         },
+         {
+          "action": "MFC_CMD",
+          "params": [
+           "SP3_SET",
+           {
+            "value": 15.0
+           }
+          ],
+          "value": null,
+          "duration_sec": null,
+          "timer_purpose": null
+         },
+         {
+          "action": "MFC_CMD",
+          "params": [
+           "SP3_ON",
+           {}
+          ],
+          "value": null,
+          "duration_sec": null,
+          "timer_purpose": null
+         },
+         {
+          "action": "MFC_CMD",
+          "params": [
+           "WAIT_PRESSURE",
+           {
+            "target": 15.0,
+            "tolerance_ratio": 0.1,
+            "stable_sec": 6.0,
+            "timeout_sec": 180.0,
+            "fail_on_timeout": false
+           }
+          ],
+          "value": null,
+          "duration_sec": null,
+          "timer_purpose": null
+         },
+         {
+          "action": "MFC_CMD",
+          "params": [
+           "SP1_SET",
+           {
+            "value": 5.0
+           }
+          ],
+          "value": null,
+          "duration_sec": null,
+          "timer_purpose": null
+         },
+         {
+          "action": "MFC_CMD",
+          "params": [
+           "SP1_ON",
+           {}
+          ],
+          "value": null,
+          "duration_sec": null,
+          "timer_purpose": null
+         },
+         {
+          "action": "MFC_CMD",
+          "params": [
+           "WAIT_PRESSURE",
+           {
+            "target": 5.0,
+            "tolerance_ratio": 0.1,
+            "stable_sec": 6.0,
+            "timeout_sec": 300.0,
+            "fail_on_timeout": true
+           }
+          ],
+          "value": null,
+          "duration_sec": null,
+          "timer_purpose": null
+         },
+         {
+          "action": "DELAY",
+          "params": null,
+          "value": null,
+          "duration_sec": 6,
+          "timer_purpose": "shutter"
+         },
+         {
+          "action": "PLC_CMD",
+          "params": [
+           "MS_button",
+           true
+          ],
+          "value": null,
+          "duration_sec": null,
+          "timer_purpose": null
+         },
+         {
+          "action": "DELAY",
+          "params": null,
+          "value": null,
+          "duration_sec": 12,
+          "timer_purpose": "process"
+         }
+        ]
+       }
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "STATE",
+      "ruleId": null,
+      "message": "IDLE→PRE_CLEAN",
+      "context": {
+       "source": "process",
+       "kind": "state",
+       "data": {
+        "from": "IDLE",
+        "to": "PRE_CLEAN",
+        "t": 5.0
+       }
+      }
+     }
+    },
+    {
+     "type": "cmd_result",
+     "data": {
+      "cmdId": null,
+      "kind": "PROCESS_START",
+      "status": "accepted",
+      "reasonCode": null,
+      "source": "web",
+      "by": "web",
+      "detail": ""
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "BLOCK",
+      "ruleId": null,
+      "message": "1 pre_clean",
+      "context": {
+       "source": "process",
+       "kind": "block",
+       "data": {
+        "no": "1",
+        "type": "pre_clean",
+        "label": "",
+        "stage": "PRE_CLEAN",
+        "params": {
+         "dc": true,
+         "rf": true,
+         "rfpulse": false,
+         "settle_sec": 1.0
+        },
+        "auto": false,
+        "phase": "start",
+        "index": 1,
+        "total": 12,
+        "t": 1760000005.3425,
+        "run_id": "2d1f1086fb6a"
+       }
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "STEP",
+      "ruleId": null,
+      "message": "[1/23] PRE: DC Power OFF",
+      "context": {
+       "source": "process",
+       "kind": "step",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "OFF_CONFIRMED",
+      "ruleId": null,
+      "message": "OUTP?=0 (1회째, OFF)",
+      "context": {
+       "source": "dc",
+       "kind": "off_confirmed",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "STEP",
+      "ruleId": null,
+      "message": "[2/23] PRE: RF Power OFF",
+      "context": {
+       "source": "process",
+       "kind": "step",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "STEP",
+      "ruleId": null,
+      "message": "[3/23] PRE: Power OFF settle",
+      "context": {
+       "source": "process",
+       "kind": "step",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "BLOCK",
+      "ruleId": null,
+      "message": "1 pre_clean → ok",
+      "context": {
+       "source": "process",
+       "kind": "block",
+       "data": {
+        "no": "1",
+        "type": "pre_clean",
+        "label": "",
+        "stage": "PRE_CLEAN",
+        "params": {
+         "dc": true,
+         "rf": true,
+         "rfpulse": false,
+         "settle_sec": 1.0
+        },
+        "auto": false,
+        "phase": "end",
+        "result": "ok",
+        "reason": null,
+        "index": 1,
+        "total": 12,
+        "elapsed_s": 3.0,
+        "t": 1760000008.3425,
+        "run_id": "2d1f1086fb6a"
+       }
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "BLOCK",
+      "ruleId": null,
+      "message": "2 gas_prep",
+      "context": {
+       "source": "process",
+       "kind": "block",
+       "data": {
+        "no": "2",
+        "type": "gas_prep",
+        "label": "",
+        "stage": "GAS_PRE",
+        "params": {
+         "ar": true,
+         "o2": false
+        },
+        "auto": false,
+        "phase": "start",
+        "index": 2,
+        "total": 12,
+        "t": 1760000008.3425,
+        "run_id": "2d1f1086fb6a"
+       }
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "STEP",
+      "ruleId": null,
+      "message": "[4/23] Ch1 Flow OFF",
+      "context": {
+       "source": "process",
+       "kind": "step",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "STATE",
+      "ruleId": null,
+      "message": "PRE_CLEAN→GAS_PRE",
+      "context": {
+       "source": "process",
+       "kind": "state",
+       "data": {
+        "from": "PRE_CLEAN",
+        "to": "GAS_PRE",
+        "t": 8.342500000000001
+       }
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "VERIFY_OK",
+      "ruleId": null,
+      "message": "ch1_off: R69=L0 0000 (1회째)",
+      "context": {
+       "source": "mfc",
+       "kind": "verify_ok",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "STEP",
+      "ruleId": null,
+      "message": "[5/23] MFC Valve Open",
+      "context": {
+       "source": "process",
+       "kind": "step",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "VERIFY_OK",
+      "ruleId": null,
+      "message": "valve_O: R6=V+100.0 (1회째)",
+      "context": {
+       "source": "mfc",
+       "kind": "verify_ok",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "BLOCK",
+      "ruleId": null,
+      "message": "2 gas_prep → ok",
+      "context": {
+       "source": "process",
+       "kind": "block",
+       "data": {
+        "no": "2",
+        "type": "gas_prep",
+        "label": "",
+        "stage": "GAS_PRE",
+        "params": {
+         "ar": true,
+         "o2": false
+        },
+        "auto": false,
+        "phase": "end",
+        "result": "ok",
+        "reason": null,
+        "index": 2,
+        "total": 12,
+        "elapsed_s": 7.0,
+        "t": 1760000015.3425,
+        "run_id": "2d1f1086fb6a"
+       }
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "BLOCK",
+      "ruleId": null,
+      "message": "3 gas_intro",
+      "context": {
+       "source": "process",
+       "kind": "block",
+       "data": {
+        "no": "3",
+        "type": "gas_intro",
+        "label": "",
+        "stage": "GAS_INTRO",
+        "params": {
+         "ar": true,
+         "ar_flow": 20.0,
+         "o2": false,
+         "o2_flow": null,
+         "zero": true
+        },
+        "auto": false,
+        "phase": "start",
+        "index": 3,
+        "total": 12,
+        "t": 1760000015.3425,
+        "run_id": "2d1f1086fb6a"
+       }
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "STEP",
+      "ruleId": null,
+      "message": "[6/23] Ch1 ZEROING",
+      "context": {
+       "source": "process",
+       "kind": "step",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "STATE",
+      "ruleId": null,
+      "message": "GAS_PRE→GAS_INTRO",
+      "context": {
+       "source": "process",
+       "kind": "state",
+       "data": {
+        "from": "GAS_PRE",
+        "to": "GAS_INTRO",
+        "t": 15.342500000000001
+       }
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "STEP",
+      "ruleId": null,
+      "message": "[7/23] PS ZEROING",
+      "context": {
+       "source": "process",
+       "kind": "step",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "STEP",
+      "ruleId": null,
+      "message": "[8/23] Ar Valve Open",
+      "context": {
+       "source": "process",
+       "kind": "step",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "PLC_COMMANDED_CHANGE",
+      "ruleId": null,
+      "message": "Ar 밸브 켜짐 (공정)",
+      "context": {
+       "source": "plc",
+       "kind": "commanded_change",
+       "data": {
+        "changes": [
+         {
+          "name": "ar_valve",
+          "label": "Ar 밸브",
+          "on": true,
+          "kind": "coil",
+          "by": "process"
+         }
+        ]
+       }
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "STEP",
+      "ruleId": null,
+      "message": "[9/23] Ch1 20.00sccm 설정",
+      "context": {
+       "source": "process",
+       "kind": "step",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "VERIFY_OK",
+      "ruleId": null,
+      "message": "flow1: R65=Q5+020.00 (1회째)",
+      "context": {
+       "source": "mfc",
+       "kind": "verify_ok",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "STEP",
+      "ruleId": null,
+      "message": "[10/23] Ch1 Flow ON",
+      "context": {
+       "source": "process",
+       "kind": "step",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "VERIFY_OK",
+      "ruleId": null,
+      "message": "ch1_on: R69=L0 1000 (1회째)",
+      "context": {
+       "source": "mfc",
+       "kind": "verify_ok",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "BLOCK",
+      "ruleId": null,
+      "message": "3 gas_intro → ok",
+      "context": {
+       "source": "process",
+       "kind": "block",
+       "data": {
+        "no": "3",
+        "type": "gas_intro",
+        "label": "",
+        "stage": "GAS_INTRO",
+        "params": {
+         "ar": true,
+         "ar_flow": 20.0,
+         "o2": false,
+         "o2_flow": null,
+         "zero": true
+        },
+        "auto": false,
+        "phase": "end",
+        "result": "ok",
+        "reason": null,
+        "index": 3,
+        "total": 12,
+        "elapsed_s": 7.0,
+        "t": 1760000022.3425,
+        "run_id": "2d1f1086fb6a"
+       }
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "BLOCK",
+      "ruleId": null,
+      "message": "4 pressure SP4",
+      "context": {
+       "source": "process",
+       "kind": "block",
+       "data": {
+        "no": "4",
+        "type": "pressure",
+        "label": "SP4",
+        "stage": "GAS_STABILIZE",
+        "params": {
+         "sp": 4,
+         "value": null,
+         "set": false,
+         "select": true,
+         "wait": false,
+         "tol_ratio": 0.1,
+         "stable_sec": 6.0,
+         "timeout_sec": null,
+         "on_timeout": null
+        },
+        "auto": false,
+        "phase": "start",
+        "index": 4,
+        "total": 12,
+        "t": 1760000022.3425,
+        "run_id": "2d1f1086fb6a"
+       }
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "STEP",
+      "ruleId": null,
+      "message": "[11/23] SP4 ON",
+      "context": {
+       "source": "process",
+       "kind": "step",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "STATE",
+      "ruleId": null,
+      "message": "GAS_INTRO→GAS_STABILIZE",
+      "context": {
+       "source": "process",
+       "kind": "state",
+       "data": {
+        "from": "GAS_INTRO",
+        "to": "GAS_STABILIZE",
+        "t": 22.342499999999998
+       }
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "VERIFY_OK",
+      "ruleId": null,
+      "message": "D4: R7=M400 (1회째)",
+      "context": {
+       "source": "mfc",
+       "kind": "verify_ok",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "BLOCK",
+      "ruleId": null,
+      "message": "4 pressure → ok",
+      "context": {
+       "source": "process",
+       "kind": "block",
+       "data": {
+        "no": "4",
+        "type": "pressure",
+        "label": "SP4",
+        "stage": "GAS_STABILIZE",
+        "params": {
+         "sp": 4,
+         "value": null,
+         "set": false,
+         "select": true,
+         "wait": false,
+         "tol_ratio": 0.1,
+         "stable_sec": 6.0,
+         "timeout_sec": null,
+         "on_timeout": null
+        },
+        "auto": false,
+        "phase": "end",
+        "result": "ok",
+        "reason": null,
+        "index": 4,
+        "total": 12,
+        "elapsed_s": 1.0,
+        "t": 1760000023.3414583,
+        "run_id": "2d1f1086fb6a"
+       }
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "BLOCK",
+      "ruleId": null,
+      "message": "5 wait 압력 안정화 대기(5초)",
+      "context": {
+       "source": "process",
+       "kind": "block",
+       "data": {
+        "no": "5",
+        "type": "wait",
+        "label": "압력 안정화 대기(5초)",
+        "stage": "GAS_STABILIZE",
+        "params": {
+         "sec": 5.0,
+         "watch": null
+        },
+        "auto": false,
+        "phase": "start",
+        "index": 5,
+        "total": 12,
+        "t": 1760000023.3414583,
+        "run_id": "2d1f1086fb6a"
+       }
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "STEP",
+      "ruleId": null,
+      "message": "[12/23] 압력 안정화 대기(5초)",
+      "context": {
+       "source": "process",
+       "kind": "step",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "DISCONNECTED",
+      "ruleId": null,
+      "message": "plc: 장치 끊김 — 1s 뒤 재연결",
+      "context": {
+       "source": "plc",
+       "kind": "disconnected",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "LINK_DOWN",
+      "ruleId": null,
+      "message": "",
+      "context": {
+       "source": "plc",
+       "kind": "link_down",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "CONNECT_FAILED",
+      "ruleId": null,
+      "message": "plc: 장치 없음 — 2s 뒤 재시도",
+      "context": {
+       "source": "plc",
+       "kind": "connect_failed",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "error",
+      "code": "ALL_STOP",
+      "ruleId": null,
+      "message": "이전 정지 상태 None",
+      "context": {
+       "source": "safety",
+       "kind": "fired",
+       "seq": "ALL_STOP"
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "SEQ_START",
+      "ruleId": null,
+      "message": "9단계",
+      "context": {
+       "source": "safety",
+       "kind": "seq_start",
+       "seq": "all_stop"
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "HEATER_RECIPE_ABORT",
+      "ruleId": null,
+      "message": "1. 조건 아님 — 건너뜀",
+      "context": {
+       "source": "safety",
+       "kind": "step",
+       "seq": "all_stop"
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "STATE",
+      "ruleId": null,
+      "message": "GAS_STABILIZE→STOPPING",
+      "context": {
+       "source": "process",
+       "kind": "state",
+       "data": {
+        "from": "GAS_STABILIZE",
+        "to": "STOPPING",
+        "t": 29.0
+       }
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "PROCESS_ABORT",
+      "ruleId": null,
+      "message": "2. PLC 출력을 끄기 전에 공정을 중단 상태(STOPPING)로 표시한다. 메인 밸브가 닫혀 중단이 두 번 나지 않게 한다(S4) → ok",
+      "context": {
+       "source": "safety",
+       "kind": "step",
+       "seq": "all_stop"
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "error",
+      "code": "PLC_OUTPUTS_OFF",
+      "ruleId": null,
+      "message": "3. PLC 비상 정지: 버튼 코일 15개 전부 OFF(펌프·밸브 포함) → 히터 RUN=0 → D00040=0 → M00200=0(D00040=0 만 v2 추가) → error:LINK_DOWN",
+      "context": {
+       "source": "safety",
+       "kind": "step",
+       "seq": "all_stop"
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "DC_SAFE_OFF",
+      "ruleId": null,
+      "message": "4. DC 를 바로 끄는 확인형 명령을 보내고 다음 단계로 간다(v1 dc_emergency_off) → sent",
+      "context": {
+       "source": "safety",
+       "kind": "step",
+       "seq": "all_stop"
+      }
+     }
+    },
+    {
+     "type": "cmd_result",
+     "data": {
+      "cmdId": null,
+      "kind": "ALL_STOP",
+      "status": "accepted",
+      "reasonCode": null,
+      "source": "web",
+      "by": "web",
+      "detail": ""
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "VERIFY_OK",
+      "ruleId": null,
+      "message": "onoff: R69=L0 0000 (1회째)",
+      "context": {
+       "source": "mfc",
+       "kind": "verify_ok",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "GAS_FLOW_OFF",
+      "ruleId": null,
+      "message": "5. MFC 유량 OFF → ok",
+      "context": {
+       "source": "safety",
+       "kind": "step",
+       "seq": "all_stop"
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "OFF_CONFIRMED",
+      "ruleId": null,
+      "message": "OUTP?=0 (1회째, OFF)",
+      "context": {
+       "source": "dc",
+       "kind": "off_confirmed",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "error",
+      "code": "OUTPUT_OFF_PENDING",
+      "ruleId": null,
+      "message": "끄기 확인 안 됨: Rotary·RV·FV·MV·Vent·Turbo·Door 올림·Door 내림·Ar 밸브·O₂ 밸브·Main 셔터·Gun1 셔터·Gun2 셔터·부저 정지·Ionizer·히터 RUN·RF 설정값·RF DAC 출력 허용 · PLC 통신이 돌아오면 자동으로 끔",
+      "context": {
+       "source": "plc",
+       "kind": "output_off_pending",
+       "data": {
+        "names": [
+         "rotary",
+         "rv",
+         "fv",
+         "mv",
+         "vent",
+         "turbo",
+         "door_up",
+         "door_down",
+         "ar_valve",
+         "o2_valve",
+         "ms",
+         "s1",
+         "s2",
+         "buzz_stop",
+         "ion_remote_on",
+         "heater_run",
+         "rf_dac",
+         "rf_dac_enable"
+        ],
+        "labels": [
+         "Rotary",
+         "RV",
+         "FV",
+         "MV",
+         "Vent",
+         "Turbo",
+         "Door 올림",
+         "Door 내림",
+         "Ar 밸브",
+         "O₂ 밸브",
+         "Main 셔터",
+         "Gun1 셔터",
+         "Gun2 셔터",
+         "부저 정지",
+         "Ionizer",
+         "히터 RUN",
+         "RF 설정값",
+         "RF DAC 출력 허용"
+        ]
+       }
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "CONNECT_FAILED",
+      "ruleId": null,
+      "message": "plc: 장치 없음 — 4s 뒤 재시도",
+      "context": {
+       "source": "plc",
+       "kind": "connect_failed",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "warn",
+      "code": "HEATER_WD_DELAY",
+      "ruleId": null,
+      "message": "히터 워치독 하트비트 지연 6.0 s (래더 10 s 에 트립)",
+      "context": {
+       "source": "plc",
+       "kind": "heater_wd_delay",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "CONNECT_FAILED",
+      "ruleId": null,
+      "message": "plc: 장치 없음 — 8s 뒤 재시도",
+      "context": {
+       "source": "plc",
+       "kind": "connect_failed",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "VERIFY_OK",
+      "ruleId": null,
+      "message": "valve_O: R6=V+100.0 (1회째)",
+      "context": {
+       "source": "mfc",
+       "kind": "verify_ok",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "GAS_EXHAUST",
+      "ruleId": null,
+      "message": "6. MFC 밸브 열기(v1 공정 정지 순서) → ok",
+      "context": {
+       "source": "safety",
+       "kind": "step",
+       "seq": "all_stop"
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "IG_FILAMENT_OFF",
+      "ruleId": null,
+      "message": "7. 조건 아님 — 건너뜀",
+      "context": {
+       "source": "safety",
+       "kind": "step",
+       "seq": "all_stop"
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "RFP_SAFE_OFF",
+      "ruleId": null,
+      "message": "8. 공정 여부와 상관없이 RF Pulse 를 바로 끈다(v1 맨 끝 rfpulse_stop) → ok",
+      "context": {
+       "source": "safety",
+       "kind": "step",
+       "seq": "all_stop"
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "AWAIT",
+      "ruleId": null,
+      "message": "9. DC OFF 결과 → ok",
+      "context": {
+       "source": "safety",
+       "kind": "step",
+       "seq": "all_stop"
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "warn",
+      "code": "SEQ_DONE",
+      "ruleId": null,
+      "message": "1:not_needed, 2:ok, 3:error:LINK_DOWN, 4:sent, 5:ok, 6:ok, 7:not_needed, 8:ok, 9:ok",
+      "context": {
+       "source": "safety",
+       "kind": "seq_done",
+       "seq": "all_stop"
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "warn",
+      "code": "ALL_STOP",
+      "ruleId": null,
+      "message": "5 wait → error",
+      "context": {
+       "source": "process",
+       "kind": "block",
+       "data": {
+        "no": "5",
+        "type": "wait",
+        "label": "압력 안정화 대기(5초)",
+        "stage": "GAS_STABILIZE",
+        "params": {
+         "sec": 5.0,
+         "watch": null
+        },
+        "auto": false,
+        "phase": "end",
+        "result": "error",
+        "reason": "ALL_STOP",
+        "index": 5,
+        "total": 12,
+        "elapsed_s": 11.3,
+        "t": 1760000034.6425,
+        "run_id": "2d1f1086fb6a"
+       }
+      }
+     }
+    },
+    {
+     "type": "run_end",
+     "data": {
+      "runId": "2d1f1086fb6a",
+      "result": "error",
+      "reasonCode": "ALL_STOP",
+      "summary": {
+       "name": "Ti 증착",
+       "executed": [
+        {
+         "no": "1",
+         "type": "pre_clean",
+         "label": "",
+         "start": 1760000005.3425,
+         "end": 1760000008.3425,
+         "result": "done",
+         "pausedSec": 0.0,
+         "revision": 1
+        },
+        {
+         "no": "2",
+         "type": "gas_prep",
+         "label": "",
+         "start": 1760000008.3425,
+         "end": 1760000015.3425,
+         "result": "done",
+         "pausedSec": 0.0,
+         "revision": 1
+        },
+        {
+         "no": "3",
+         "type": "gas_intro",
+         "label": "",
+         "start": 1760000015.3425,
+         "end": 1760000022.3425,
+         "result": "done",
+         "pausedSec": 0.0,
+         "revision": 1
+        },
+        {
+         "no": "4",
+         "type": "pressure",
+         "label": "SP4",
+         "start": 1760000022.3425,
+         "end": 1760000023.3414583,
+         "result": "done",
+         "pausedSec": 0.0,
+         "revision": 1
+        },
+        {
+         "no": "5",
+         "type": "wait",
+         "label": "압력 안정화 대기(5초)",
+         "start": 1760000023.3414583,
+         "end": 1760000034.6425,
+         "result": "aborted",
+         "pausedSec": 0.0,
+         "revision": 1
+        }
+       ],
+       "revision": 1,
+       "skips": 0,
+       "pauses": 0,
+       "pausedSec": 0.0,
+       "shutterClosedSec": 0.0
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "STATE",
+      "ruleId": null,
+      "message": "STOPPING→ABORTED",
+      "context": {
+       "source": "process",
+       "kind": "state",
+       "data": {
+        "from": "STOPPING",
+        "to": "ABORTED",
+        "t": 34.64249999999999
+       }
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "STATE",
+      "ruleId": null,
+      "message": "ABORTED→IDLE",
+      "context": {
+       "source": "process",
+       "kind": "state",
+       "data": {
+        "from": "ABORTED",
+        "to": "IDLE",
+        "t": 35.342499999999994
+       }
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "BLACKBOX",
+      "ruleId": null,
+      "message": "comm_loss: 106행",
+      "context": {
+       "source": "plc",
+       "kind": "blackbox",
+       "data": {
+        "data_rows": 106
+       }
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "CONNECT_FAILED",
+      "ruleId": null,
+      "message": "plc: 장치 없음 — 16s 뒤 재시도",
+      "context": {
+       "source": "plc",
+       "kind": "connect_failed",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "PARAMS_READ",
+      "ruleId": null,
+      "message": "컨트롤러 값을 읽었습니다(연결) · 35개",
+      "context": {
+       "source": "mfc",
+       "kind": "params_read",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "CONNECT_FAILED",
+      "ruleId": null,
+      "message": "plc: 장치 없음 — 32s 뒤 재시도",
+      "context": {
+       "source": "plc",
+       "kind": "connect_failed",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "warn",
+      "code": "OUTPUT_OFF_EXPIRED",
+      "ruleId": null,
+      "message": "Rotary·RV·FV·MV·Vent·Turbo·Door 올림·Door 내림·부저 정지·Ionizer 끄기를 낸 지 30 s 안에 PLC 통신이 돌아오지 않아 끄지 않음 · 상태 확인",
+      "context": {
+       "source": "plc",
+       "kind": "output_off_expired",
+       "data": {
+        "names": [
+         "rotary",
+         "rv",
+         "fv",
+         "mv",
+         "vent",
+         "turbo",
+         "door_up",
+         "door_down",
+         "buzz_stop",
+         "ion_remote_on"
+        ],
+        "limit_s": 30.0
+       }
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "warn",
+      "code": "PLC_DISCONNECTED",
+      "ruleId": "S7",
+      "message": "NOTIFY, BLACKBOX_DUMP",
+      "context": {
+       "source": "safety",
+       "kind": "fired",
+       "seq": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "BLACKBOX",
+      "ruleId": null,
+      "message": "plc_disconnected: 106행",
+      "context": {
+       "source": "plc",
+       "kind": "blackbox",
+       "data": {
+        "data_rows": 106
+       }
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "CONNECTED",
+      "ruleId": null,
+      "message": "단절 63.0s 뒤",
+      "context": {
+       "source": "plc",
+       "kind": "connected",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "HEATER_CONFIG_OK",
+      "ruleId": null,
+      "message": "히터 한계값 쓰기·되읽기 일치",
+      "context": {
+       "source": "plc",
+       "kind": "heater_config_ok",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "MARKER_WRITTEN",
+      "ruleId": null,
+      "message": "D00060=0xC3A8",
+      "context": {
+       "source": "plc",
+       "kind": "marker_written",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "OUTPUT_OFF_APPLIED",
+      "ruleId": null,
+      "message": "기다리던 끄기 확인: Ar 밸브·O₂ 밸브·Main 셔터·Gun1 셔터·Gun2 셔터·히터 RUN·RF 설정값·RF DAC 출력 허용 (60.2 s 걸림)",
+      "context": {
+       "source": "plc",
+       "kind": "output_off_applied",
+       "data": {
+        "names": [
+         "ar_valve",
+         "o2_valve",
+         "ms",
+         "s1",
+         "s2",
+         "heater_run",
+         "rf_dac",
+         "rf_dac_enable"
+        ],
+        "took_s": 60.2
+       }
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "RELEASED",
+      "ruleId": "S7",
+      "message": "",
+      "context": {
+       "source": "safety",
+       "kind": "released",
+       "seq": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "LINK_UP",
+      "ruleId": null,
+      "message": "",
+      "context": {
+       "source": "plc",
+       "kind": "link_up",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "HEATER_WD_RECOVERED",
+      "ruleId": null,
+      "message": "히터 워치독 하트비트 회복(지연 최대 65.0 s)",
+      "context": {
+       "source": "plc",
+       "kind": "heater_wd_recovered",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "PARAMS_READ",
+      "ruleId": null,
+      "message": "컨트롤러 값을 읽었습니다(공정 끝) · 35개",
+      "context": {
+       "source": "mfc",
+       "kind": "params_read",
+       "data": null
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "o_button_not_delivered",
+   "covers": "PLC 가 답하지 않는 때의 PLC 버튼 — 전달되지 않은 조작",
+   "envelopes": [
+    {
+     "type": "hello",
+     "data": {
+      "equipment": "CHK2",
+      "instance": "fc1944e02ffc4ed8b95d319d3f750edd",
+      "program": "chk-v2",
+      "version": "unknown",
+      "runMode": "prod",
+      "schemaHash": "217be38f841ff58169c45794c5538a07f99b849685b82016ba9394e49b5ee9ff",
+      "configVersion": 0,
+      "webSchemaHash": "3560f5cfd46a037d386c954e6b9a96049824aec801f14a7e6242a545e1d7987d",
+      "overriddenKeys": [],
+      "snapshotColumns": [
+       "ts",
+       "seq",
+       "jitter_ms",
+       "skipped",
+       "proc.state",
+       "proc.run_id",
+       "proc.row",
+       "proc.block",
+       "proc.block_type",
+       "proc.block_label",
+       "proc.remain_s",
+       "proc.alarms",
+       "proc.paused",
+       "proc.revision",
+       "proc.manual",
+       "plc.q",
+       "plc.age_s",
+       "plc.rotary",
+       "plc.rv",
+       "plc.fv",
+       "plc.mv",
+       "plc.vent",
+       "plc.turbo",
+       "plc.door_up",
+       "plc.door_down",
+       "plc.ar_valve",
+       "plc.o2_valve",
+       "plc.ms",
+       "plc.s1",
+       "plc.s2",
+       "plc.buzz_stop",
+       "plc.mv_interlock",
+       "plc.air",
+       "plc.g1",
+       "plc.g2",
+       "plc.atm",
+       "plc.water",
+       "plc.ion_remote_on",
+       "plc.ion_run",
+       "plc.ion_lamp",
+       "plc.ion_ot",
+       "plc.marker_ok",
+       "plc.wd_counter",
+       "heater.q",
+       "heater.age_s",
+       "heater.pv",
+       "heater.pv2",
+       "heater.sv",
+       "heater.cur_sv",
+       "heater.sv_ramp",
+       "heater.sv2",
+       "heater.sv_limit",
+       "heater.ot2_limit",
+       "heater.sv2_max",
+       "heater.mv",
+       "heater.mv_limit",
+       "heater.current_est",
+       "heater.run",
+       "heater.itl",
+       "heater.fault",
+       "heater.ot",
+       "heater.tc_err",
+       "heater.wd_err",
+       "heater.pid_run",
+       "heater.pv_sel",
+       "heater.pv_sel_eff",
+       "heater.pid_err",
+       "heater.hold",
+       "heater.ctrl_mode",
+       "heater.casc_state",
+       "heater.r1",
+       "heater.bias",
+       "heater.bias_ff",
+       "heater.bias_int",
+       "heater.r1_lag",
+       "heater.tc1_ema",
+       "heater.sv2_map",
+       "rf.q",
+       "rf.age_s",
+       "rf.fwd_w",
+       "rf.ref_w",
+       "rf.dac",
+       "rf.dac_enable",
+       "rf.set_w",
+       "rf.out_on",
+       "rf.cmd_on",
+       "rf.uncommanded",
+       "mfc.q",
+       "mfc.age_s",
+       "mfc.ar_sccm",
+       "mfc.ar_sccm.q",
+       "mfc.ar_sccm.age_s",
+       "mfc.o2_sccm",
+       "mfc.o2_sccm.q",
+       "mfc.o2_sccm.age_s",
+       "mfc.pressure_mtorr",
+       "mfc.valve_pct",
+       "mfc.valve_pct.q",
+       "mfc.valve_pct.age_s",
+       "mfc.ar_set",
+       "mfc.o2_set",
+       "mfc.ar_on",
+       "mfc.o2_on",
+       "mfc.sp_active",
+       "mfc.sp_mtorr",
+       "mfc.sp_sel_mtorr",
+       "mfc.sp1_dev_mtorr",
+       "mfc.sp2_dev_mtorr",
+       "mfc.sp3_dev_mtorr",
+       "mfc.sp4_dev_mtorr",
+       "mfc.sp5_dev_mtorr",
+       "mfc.read_plan",
+       "mfc.valve_read",
+       "dc.q",
+       "dc.age_s",
+       "dc.v",
+       "dc.i",
+       "dc.p",
+       "dc.i_set",
+       "dc.out",
+       "dc.set_w",
+       "rfp.q",
+       "rfp.age_s",
+       "rfp.fwd_w",
+       "rfp.fwd_w.q",
+       "rfp.fwd_w.age_s",
+       "rfp.ref_w",
+       "rfp.out_on",
+       "rfp.out_on.q",
+       "rfp.out_on.age_s",
+       "rfp.itl_open",
+       "rfp.itl_open.q",
+       "rfp.itl_open.age_s",
+       "rfp.status_raw",
+       "rfp.status_raw.q",
+       "rfp.status_raw.age_s",
+       "rfp.set_w",
+       "rfp.freq_hz",
+       "rfp.duty_pct",
+       "rfp.read_plan",
+       "ig.q",
+       "ig.age_s",
+       "ig.ion_torr",
+       "ig.a_torr",
+       "ig.b_torr",
+       "ig.filament",
+       "ig.emission",
+       "ig.degas",
+       "ig.err_code",
+       "ig.ion_state",
+       "ig.a_state",
+       "ig.b_state"
+      ],
+      "commandKinds": [
+       "PROCESS_STOP",
+       "ALL_STOP",
+       "BUZZ_STOP",
+       "HEATER_STOP",
+       "PROCESS_START",
+       "RECIPE_LOAD",
+       "RECIPE_CLEAR",
+       "RECIPE_START",
+       "HEATER_SV",
+       "HEATER_ON",
+       "HEATER_OFF",
+       "HEATER_RESET",
+       "HEATER_GAS_RELEASE",
+       "HEATER_RECIPE_RUN",
+       "HEATER_RECIPE_STOP",
+       "HEATER_RECIPE_HOLD",
+       "HEATER_RECIPE_SKIP",
+       "PLC_BUTTON",
+       "IG_FILAMENT",
+       "PROCESS_ADJUST",
+       "PROCESS_SKIP",
+       "PROCESS_PAUSE",
+       "PROCESS_RESUME",
+       "PROCESS_EDIT",
+       "MANUAL_BLOCK",
+       "MANUAL_END"
+      ],
+      "hmiControl": "unlock",
+      "hmiRelockMin": 10,
+      "writesAllowed": true,
+      "deviceUtc": "2025-10-09T08:53:20.000Z"
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "CONNECTED",
+      "ruleId": null,
+      "message": "",
+      "context": {
+       "source": "plc",
+       "kind": "connected",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "CONNECTED",
+      "ruleId": null,
+      "message": "",
+      "context": {
+       "source": "mfc",
+       "kind": "connected",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "CONNECTED",
+      "ruleId": null,
+      "message": "",
+      "context": {
+       "source": "dc",
+       "kind": "connected",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "CONNECTED",
+      "ruleId": null,
+      "message": "",
+      "context": {
+       "source": "ig",
+       "kind": "connected",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "IDENTITY",
+      "ruleId": null,
+      "message": "ODA Technologies,EX-Series,2.1-1.0-1.6",
+      "context": {
+       "source": "dc",
+       "kind": "identity",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "HEATER_CONFIG_OK",
+      "ruleId": null,
+      "message": "히터 한계값 쓰기·되읽기 일치",
+      "context": {
+       "source": "plc",
+       "kind": "heater_config_ok",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "MARKER_WRITTEN",
+      "ruleId": null,
+      "message": "D00060=0xFCCE",
+      "context": {
+       "source": "plc",
+       "kind": "marker_written",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "IDENTITY_OK",
+      "ruleId": null,
+      "message": "F → 0",
+      "context": {
+       "source": "ig",
+       "kind": "identity_ok",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "SYST_ERR",
+      "ruleId": null,
+      "message": "+0,\"No error\"",
+      "context": {
+       "source": "dc",
+       "kind": "syst_err",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "FS",
+      "ruleId": null,
+      "message": "FS Ar 100 sccm · O2 100 sccm (R70/R71)",
+      "context": {
+       "source": "mfc",
+       "kind": "fs",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "LAST_STATE",
+      "ruleId": null,
+      "message": "FACT:LAST-STA? = DISABLE",
+      "context": {
+       "source": "dc",
+       "kind": "last_state",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "REMOTE_STATE",
+      "ruleId": null,
+      "message": "R37 'M006': X=0(매뉴얼상 Local)이지만 v1 은 원격 제어가 됨(10/20 bench). 정보로만 씀",
+      "context": {
+       "source": "mfc",
+       "kind": "remote_state",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "SCALE",
+      "ruleId": null,
+      "message": "MFC 압력 FS 1 Torr · 유량 FS 100·단위 SCCM 확인",
+      "context": {
+       "source": "mfc",
+       "kind": "scale",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "LINK_UP",
+      "ruleId": null,
+      "message": "",
+      "context": {
+       "source": "plc",
+       "kind": "link_up",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "TIMEOUT",
+      "ruleId": null,
+      "message": "plc:하트비트 무응답 1회",
+      "context": {
+       "source": "plc",
+       "kind": "timeout",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "TIMEOUT",
+      "ruleId": null,
+      "message": "plc:fast 무응답 2회",
+      "context": {
+       "source": "plc",
+       "kind": "timeout",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "cmd_result",
+     "data": {
+      "cmdId": null,
+      "kind": "PLC_BUTTON",
+      "status": "accepted",
+      "reasonCode": null,
+      "source": "web",
+      "by": "web",
+      "detail": ""
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "TIMEOUT",
+      "ruleId": null,
+      "message": "plc:fast 무응답 3회",
+      "context": {
+       "source": "plc",
+       "kind": "timeout",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "DISCONNECTED",
+      "ruleId": null,
+      "message": "무응답 3회 연속 — 1s 뒤 재연결",
+      "context": {
+       "source": "plc",
+       "kind": "disconnected",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "warn",
+      "code": "COMMAND_WRITE_FAILED",
+      "ruleId": null,
+      "message": "조작이 장비에 전달되지 않음: Ionizer 켜기 (통신 끊김) · 상태를 확인하고 필요하면 다시 조작하세요",
+      "context": {
+       "source": "app",
+       "kind": "command_write_failed",
+       "data": {
+        "command": "PLC_BUTTON",
+        "what": "Ionizer 켜기",
+        "cmdId": null,
+        "by": "web",
+        "status": "link_down",
+        "error": "LINK_DOWN"
+       }
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "LINK_DOWN",
+      "ruleId": null,
+      "message": "",
+      "context": {
+       "source": "plc",
+       "kind": "link_down",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "CONNECTED",
+      "ruleId": null,
+      "message": "단절 1.0s 뒤",
+      "context": {
+       "source": "plc",
+       "kind": "connected",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "CONNECT_RETRY",
+      "ruleId": null,
+      "message": "초기화 첫 질의 무응답 — 0.3 s 뒤 1회 다시",
+      "context": {
+       "source": "plc",
+       "kind": "connect_retry",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "DISCONNECTED",
+      "ruleId": null,
+      "message": "연결 초기화 실패: read timeout (partial 0 bytes) — 2s 뒤 재연결",
+      "context": {
+       "source": "plc",
+       "kind": "disconnected",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "warn",
+      "code": "HEATER_WD_DELAY",
+      "ruleId": null,
+      "message": "히터 워치독 하트비트 지연 6.0 s (래더 10 s 에 트립)",
+      "context": {
+       "source": "plc",
+       "kind": "heater_wd_delay",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "CONNECTED",
+      "ruleId": null,
+      "message": "단절 4.3s 뒤",
+      "context": {
+       "source": "plc",
+       "kind": "connected",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "HEATER_CONFIG_OK",
+      "ruleId": null,
+      "message": "히터 한계값 쓰기·되읽기 일치",
+      "context": {
+       "source": "plc",
+       "kind": "heater_config_ok",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "MARKER_WRITTEN",
+      "ruleId": null,
+      "message": "D00060=0xFF6C",
+      "context": {
+       "source": "plc",
+       "kind": "marker_written",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "LINK_UP",
+      "ruleId": null,
+      "message": "",
+      "context": {
+       "source": "plc",
+       "kind": "link_up",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "HEATER_WD_RECOVERED",
+      "ruleId": null,
+      "message": "히터 워치독 하트비트 회복(지연 최대 7.0 s)",
+      "context": {
+       "source": "plc",
+       "kind": "heater_wd_recovered",
+       "data": null
+      }
+     }
+    },
+    {
+     "type": "event",
+     "data": {
+      "level": "info",
+      "code": "PARAMS_READ",
+      "ruleId": null,
+      "message": "컨트롤러 값을 읽었습니다(연결) · 35개",
+      "context": {
+       "source": "mfc",
+       "kind": "params_read",
+       "data": null
       }
      }
     }
