@@ -1891,7 +1891,8 @@ class ProcessEngine:
 
     def _heater_target_now(self, fallback: float) -> float:
         """공정이 지금 쓰는 히터 목표(공정 중 수정한 값 포함) — 공정 소유가 아니면 fallback(레시피 값)."""
-        t = self.heater.proc.get("target") if self.heater is not None and self.heater.owner == "process" else None
+        h = self.heater
+        t = (getattr(h, "proc", None) or {}).get("target") if getattr(h, "owner", None) == "process" else None
         return float(t) if t is not None else float(fallback)
 
     def _settle_feed(self, view) -> None:
