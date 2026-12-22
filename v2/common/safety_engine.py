@@ -534,9 +534,10 @@ class SafetyEngine:
         self._threads.append(self.clock.start_thread(run, f"safety-{name}"))
 
     def new_run(self) -> None:
-        """공정 시작 때 — 사유 초기화."""
+        """공정 시작 때 — 사유, 그리고 지난 공정에서 '조치 실패로 공정 출력 끄기를 대신한' 표시를 비운다(W-30 보완 D20)."""
         with self._lock:
             self.run_reason = None
+            self._fallback_done.clear()
 
     @property
     def busy(self) -> bool:

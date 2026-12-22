@@ -115,6 +115,11 @@ class ProcEvent:
     data: Optional[dict] = None
 
 
+RESUME_OPEN_WAIT_S = 5.0        # 재개 — Main 셔터 열림이 읽힐 때까지(W-30 보완 E21)
+PAUSE_CLOSE_WARN_S = 3.0        # 일시정지 중 Main 셔터가 이만큼 열려 있으면 경고
+MAIN_CLOSED_WARN_S = 2.0        # 증착 중 Main 셔터가 이보다 오래 닫혀 있으면 경고·기록(E26)
+
+
 class _NextTick:
     def __init__(self, t_mono: float) -> None:
         self.t_mono = t_mono
@@ -195,6 +200,8 @@ class ProcessEngine:
         self.exec_log: List[Dict[str, Any]] = []   # 블록 실행 결과(행마다)
         self.skips = self.pauses = 0
         self.paused_total = 0.0
+        self.ms_closed_s = 0.0                  # 증착 중 Main 셔터가 닫혀 있던 초(W-30 보완 E26 — run_end summary)
+        self._ms_closed: Optional[Dict[str, Any]] = None
         self.block_paused = 0.0                 # 지금 블록이 멈춘 초 합
         self.block_wall0 = 0.0
         self.block_rev = 0
@@ -1134,6 +1141,7 @@ class ProcessEngine:
         self.revision, self.paused, self.exec_log = 1, None, []
         self.skips = self.pauses = 0
         self.paused_total = self.block_paused = 0.0
+        self.ms_closed_s, self._ms_closed = 0.0, None
         self.blocks_version += 1
         h = {"DC_POWER_STOP": self._h_dc_stop, "RF_POWER_STOP": self._h_rf_stop, "RF_PULSE_STOP": self._h_rfp_stop,
              "HEATER_RAMP": self._h_heater_ramp, "HEATER_SET": self._h_heater_set, "HEATER_WAIT": self._h_heater_wait,
@@ -1316,8 +1324,9 @@ class ProcessEngine:
             if self.state == "MANUAL_WAIT":
                 return                                   # 수동 대기 — 실행할 블록 없음(파워 제어·안전 규칙은 그대로 돈다)
             if self.paused is not None:
-                self._pause_tick(now)                   # 멈춘 동안은 스텝 실행기를 돌리지 않는다(판정·시간 한도 멈춤)
+                self._pause_tick(now, view)             # 멈춘 동안은 스텝 실행기를 돌리지 않는다(판정·시간 한도 멈춤)
                 return
+            self._main_shutter_watch(view, now)
             self.runner.tick(view, now)
             if self.runner.failed and self.state in ACT:
                 if self.safety is not None:
@@ -1454,10 +1463,14 @@ class ProcessEngine:
                 b_no, b_type, b_label = b.no, b.type, b.label
             remain = self.remain_s()
             self.paused = {"t0": now, "at": self.clock.wall(), "no": b_no, "type": b_type, "label": b_label, "kind": kind,
-                           "by": by, "source": source, "remainS": remain, "warned": False, "msClosed": False}
+                           "by": by, "source": source, "remainS": remain, "warned": False, "msClosed": False,
+                           "reopen": False, "opening": None, "msOpenSince": None, "msWarned": False}
             if kind == "main":
-                self.plc.set_button("ms", False, by="process")
+                self._ms_closed_end()                               # 멈춘 시간은 '증착 중 닫혀 있던 초'가 아니다(E26)
+                self.plc.set_button("ms", False, by="process")      # 끊김에 버려져도 끄기 기억이 닫는다(W-30 보완 A1)
                 self.paused["msClosed"] = True
+                # 다시 여는 것은 증착 시간 단계에서 멈췄을 때만(E23) — 닫기 단계에서 멈췄으면 닫힌 채로
+                self.paused["reopen"] = bool((s.spec or {}).get("main")) if s is not None else False
             self.pauses += 1
             self._ctl_event("pause", "PROCESS_PAUSE", f"블록 {b_no} 일시정지 ({by or source})",
                             {"by": by, "source": source, "no": b_no, "type": b_type, "label": b_label, "kind": kind,
@@ -1473,13 +1486,27 @@ class ProcessEngine:
             if revision != (0 if self.state == "CSV_DELAY" else self.revision):
                 self.reject_detail = f"지금 판 {0 if self.state == 'CSV_DELAY' else self.revision}"
                 return "PAUSE_STALE"
-            p = dict(self.paused)
-            dur = self._end_pause(self.clock.monotonic(), resumed=True)
-            self._ctl_event("resume", "PROCESS_RESUME", f"블록 {p['no']} 재개 — {dur:.0f} s 멈춤 ({by or source})",
-                            {"by": by, "source": source, "no": p["no"], "type": p["type"], "label": p["label"],
-                             "kind": p["kind"], "pausedSec": round(dur, 1),
-                             "cleaned": ["Main 셔터 다시 엶"] if p["msClosed"] else []})
+            if self.paused["opening"] is not None:
+                return None                                 # 이미 재개 중 — 셔터가 열리기를 기다린다
+            if self.paused["reopen"]:
+                # 셔터가 열린 것으로 읽힌 뒤에 시간을 다시 센다(W-30 보완 E21) — _pause_tick 이 본다
+                self.paused["opening"] = {"t0": self.clock.monotonic(), "by": by, "source": source}
+                self.blocks_version += 1
+                self.plc.set_button("ms", True, by="process")
+                return None
+            self._resume_now(by, source, [])
             return None
+
+    def _resume_now(self, by: Optional[str], source: str, cleaned: List[str]) -> None:
+        p = dict(self.paused)
+        r = self.runner
+        s, cur = (r.step, r.cur) if r is not None and self.state != "CSV_DELAY" else (None, None)
+        dur = self._end_pause(self.clock.monotonic(), resumed=True)
+        if p["msClosed"] and s is not None and s.action == "PLC_CMD" and s.params == ("MS_button", True) and cur is not None:
+            cur.issued, cur.done, cur.err, cur.t0 = False, False, None, self.clock.monotonic()   # 여는 단계에서 멈춤 — 그 단계를 다시
+        self._ctl_event("resume", "PROCESS_RESUME", f"블록 {p['no']} 재개 — {dur:.0f} s 멈춤 ({by or source})",
+                        {"by": by, "source": source, "no": p["no"], "type": p["type"], "label": p["label"],
+                         "kind": p["kind"], "pausedSec": round(dur, 1), "cleaned": cleaned})
 
     def _end_pause(self, now: float, resumed: bool) -> float:
         """멈춤 끝 — 멈춘 초를 기록하고, 지금 스텝의 시작 시각을 그만큼 미루고 안정 판정을 처음부터(재개)."""
@@ -1513,12 +1540,66 @@ class ProcessEngine:
             self.settle_track.since = None
         if s is not None and s.action == "IG_BASE_WAIT" and self.base.get("relight_t0") is not None:
             self.base["relight_t0"] += dur
-        if resumed and p.get("msClosed"):
-            self.plc.set_button("ms", True, by="process")
         return dur
 
-    def _pause_tick(self, now: float) -> None:
-        """멈춘 동안 — PROCESS_PAUSE_MAX_SEC 5분 전 경고, 넘으면 정지 순서(PAUSE_TIMEOUT)."""
+    def _pause_shutter(self, view, now: float) -> bool:
+        """멈춘 동안의 Main 셔터(W-30 보완 E21) — 재개 중이면 열림이 읽힐 때 재개(True), RESUME_OPEN_WAIT_S 안에 안 열리면
+        다시 닫고 멈춘 상태로. 멈춘 채 열려 있으면 경고(닫기는 끄기 기억이 다시 보낸다)."""
+        p = self.paused
+        ms = view.get("plc.ms") if view is not None else None
+        op = p["opening"]
+        if op is not None:
+            if ms is True:
+                self._resume_now(op["by"], op["source"], ["Main 셔터 다시 엶"])
+                return True
+            if now - op["t0"] >= RESUME_OPEN_WAIT_S:
+                p["opening"], p["msOpenSince"] = None, None
+                self.blocks_version += 1
+                self.plc.set_button("ms", False, by="process")       # 늦게 열려 멈춘 채 증착되지 않게
+                self._emit(ProcEvent("warn", f"Main 셔터가 {RESUME_OPEN_WAIT_S:.0f} s 안에 열리지 않아 재개하지 않음. 멈춘 상태를 유지함",
+                                     "RESUME_SHUTTER_NOT_OPEN", {"no": p["no"], "level": "warn"}))
+            return False
+        if p["msClosed"] and ms is True:
+            if p["msOpenSince"] is None:
+                p["msOpenSince"] = now
+            elif not p["msWarned"] and now - p["msOpenSince"] >= PAUSE_CLOSE_WARN_S:
+                p["msWarned"] = True
+                self._emit(ProcEvent("warn", "일시정지 중인데 Main 셔터가 닫히지 않음", "PAUSE_SHUTTER_NOT_CLOSED",
+                                     {"no": p["no"], "level": "warn"}))
+        elif ms is False:
+            p["msOpenSince"] = None
+        return False
+
+    def _main_shutter_watch(self, view, now: float) -> None:
+        """증착 시간 단계에서 Main 셔터가 MAIN_CLOSED_WARN_S 넘게 닫힘으로 읽히면 경고하고 닫혀 있던 초를 센다(E26). 공정은 계속."""
+        s = self.runner.step if self.runner is not None else None
+        ms = view.get("plc.ms") if s is not None and (s.spec or {}).get("main") else True
+        c = self._ms_closed
+        if ms is False:
+            if c is None:
+                c = self._ms_closed = {"t0": now, "last": now, "warned": False}
+            c["last"] = now
+            if not c["warned"] and now - c["t0"] > MAIN_CLOSED_WARN_S:
+                c["warned"] = True
+                self._emit(ProcEvent("warn", f"증착 중 Main 셔터가 {now - c['t0']:.0f} s 째 닫혀 있음. 공정은 계속함",
+                                     "SHUTTER_CLOSED_IN_MAIN", {"level": "warn"}))
+        elif ms is True and c is not None:
+            self._ms_closed_end(now if s is not None and (s.spec or {}).get("main") else None)
+
+    def _ms_closed_end(self, at: Optional[float] = None) -> None:
+        """닫혀 있던 구간 하나를 마감 — at 이 없으면 마지막으로 닫힘을 읽은 때까지(단계가 끝남·일시정지)."""
+        c, self._ms_closed = self._ms_closed, None
+        if c is not None and c["warned"]:
+            self.ms_closed_s += (c["last"] if at is None else at) - c["t0"]
+
+    def shutter_closed_s(self) -> float:
+        c = self._ms_closed
+        return self.ms_closed_s + (c["last"] - c["t0"] if c is not None and c["warned"] else 0.0)
+
+    def _pause_tick(self, now: float, view=None) -> None:
+        """멈춘 동안 — 셔터 확인, PROCESS_PAUSE_MAX_SEC 5분 전 경고, 넘으면 정지 순서(PAUSE_TIMEOUT)."""
+        if self.paused is not None and self._pause_shutter(view, now):
+            return
         p = self.paused
         mx = float(self.cfg["PROCESS_PAUSE_MAX_SEC"])
         if p is None or mx <= 0:
@@ -1595,7 +1676,7 @@ class ProcessEngine:
     def run_summary(self) -> Dict[str, Any]:
         """run_end summary — 실행된 순서·마지막 판·건너뛴/멈춘 횟수(웹 DB 는 이 객체를 그대로 저장)."""
         return {"executed": list(self.exec_log), "revision": self.revision, "skips": self.skips, "pauses": self.pauses,
-                "pausedSec": round(self.paused_total, 1)}
+                "pausedSec": round(self.paused_total, 1), "shutterClosedSec": round(self.shutter_closed_s(), 1)}
 
     def run_state(self, full: bool, base: bool = False) -> Optional[Dict[str, Any]]:
         """state.run — 판·지금 블록·멈춤(늘), 블록 목록은 full 일 때만(바뀌었거나 주기적으로 — hub).
@@ -1655,7 +1736,8 @@ class ProcessEngine:
         if p is None:
             return None
         return {"at": p["at"], "no": p["no"], "type": p["type"], "label": p["label"], "kind": p["kind"], "by": p["by"],
-                "source": p["source"], "remainS": p["remainS"], "pausedS": round(self.clock.monotonic() - p["t0"], 1)}
+                "source": p["source"], "remainS": p["remainS"], "pausedS": round(self.clock.monotonic() - p["t0"], 1),
+                "opening": p["opening"] is not None}
 
     # ── 스텝 처리기(StepRunner handlers) ──
     def _h_dc_stop(self, r, s, cur, view, now):
@@ -1807,11 +1889,19 @@ class ProcessEngine:
         self.settle_track = SettleTracker(target, float(sp.get("tol", self.cfg["HEATER_SHUTTER_SETTLE_TOL_C"])),
                                           float(sp.get("sec", self.cfg["HEATER_SHUTTER_SETTLE_SEC"])), self.clock.monotonic)
 
+    def _heater_target_now(self, fallback: float) -> float:
+        """공정이 지금 쓰는 히터 목표(공정 중 수정한 값 포함) — 공정 소유가 아니면 fallback(레시피 값)."""
+        t = self.heater.proc.get("target") if self.heater is not None and self.heater.owner == "process" else None
+        return float(t) if t is not None else float(fallback)
+
     def _settle_feed(self, view) -> None:
         """승온 대기 통과 뒤 매 tick — TC1 과 캐스케이드 최종 목표(공정 목표와 같아야 연속)."""
         tr = self.settle_track
         if tr is None:
             return
+        target = self._heater_target_now(tr.target)
+        if abs(tr.target - target) > float(self.cfg["HEATER_RAMP_DONE_TOL_C"]):
+            tr = self.settle_track = SettleTracker(target, tr.tol, tr.need, self.clock.monotonic)   # 공정 중 목표를 바꿈(E25)
         c = self.heater.casc.snapshot()
         final_ok = c.get("final") is not None and abs(float(c["final"]) - tr.target) <= float(self.cfg["HEATER_RAMP_DONE_TOL_C"])
         tr.feed(view.get("heater.pv"), final_ok=final_ok)
@@ -1840,7 +1930,7 @@ class ProcessEngine:
                                              f" (상태 {c.get('state') or '-'}, 공정이 히터를 소유하지 않음)",
                                      "HEATER_SETTLE_SKIPPED", {"level": "warn"}))
                 return "next"
-            target = float(s.value) if s.value is not None else float(c.get("final") or 0.0)
+            target = self._heater_target_now(float(s.value) if s.value is not None else float(c.get("final") or 0.0))
             tr = self.settle_track
             if tr is None or abs(tr.target - target) > float(self.cfg["HEATER_RAMP_DONE_TOL_C"]):
                 self._settle_track_start(target, s)          # 승온 대기를 거치지 않은 경우 — 지금부터 센다
@@ -2008,8 +2098,10 @@ class ProcessEngine:
             return self.overrides.get(ai.key)
         return self.overrides.get(ai.key, self.cur_vals.get(ai.key))
 
-    def adjust(self, device: str, item: str, value: Any, source: str = "web", by: Optional[str] = None) -> Optional[str]:
-        """PROCESS_ADJUST — 돌려주는 값은 거부 사유 코드 또는 None. 결과는 ProcEvent("adjust")(by = 요청자)."""
+    def adjust(self, device: str, item: str, value: Any, source: str = "web", by: Optional[str] = None,
+               no: Any = None) -> Optional[str]:
+        """PROCESS_ADJUST — 돌려주는 값은 거부 사유 코드 또는 None. 결과는 ProcEvent("adjust")(by = 요청자).
+        no = 화면이 본 블록 번호(있으면 지금 블록과 같아야 한다, W-30 보완 E22)."""
         with self._lock:
             self._adjust_by = by
             self.reject_detail = ""
@@ -2020,6 +2112,9 @@ class ProcessEngine:
                 return "BAD_ARGS"
             old = self._adjust_old(ai)
             why = self._adjust_check(ai, value)
+            if not why and no is not None and str(no) != (str(self.block.no) if self.block is not None else ""):
+                self.reject_detail = f"지금 블록 {self.block.no if self.block is not None else '-'}"
+                why = "ADJUST_STALE"
             if why:
                 self._adjust_rec(device, item, old, value, source, "rejected", why)
                 return why
@@ -2157,7 +2252,8 @@ class ProcessEngine:
         if key == "process.main_remaining":
             s = r.step
             if s is not None and (s.spec or {}).get("main") and r.cur is not None:
-                r.cur.extra["dur"] = (now - r.cur.t0) + float(value)
+                at = self.paused["t0"] if self.paused is not None else now     # 멈춘 동안은 멈춘 때 기준(W-30 보완 E22)
+                r.cur.extra["dur"] = (at - r.cur.t0) + float(value)
                 return "applied"
             self.overrides[key] = float(value)
             return "scheduled"
@@ -2271,6 +2367,8 @@ class ProcessEngine:
                     self.rfc.start(rf_w, float(p.get("rf_offset", self.cfg["RF_CAL_OFFSET"]) or 0.0),
                                    float(p.get("rf_param", self.cfg["RF_CAL_GAIN"]) or 1.0))
             if rfp_w > 0:
+                live = self.rfp_on and self.rfp_started and bool(getattr(self.rfp, "maybe_on", False))
+                was = dict(self.cur_vals)
                 self.rfp_on, self.rfp_target = True, rfp_w
                 self._power_on_mark("rfp")
                 self.cur_vals.update({"rfpulse.power": rfp_w, "rfpulse.freq_hz": fhz, "rfpulse.duty": duty})
@@ -2279,7 +2377,14 @@ class ProcessEngine:
                     self.rfp_started = reason is None
                     if self.safety is not None:
                         self.safety.on_rfp_start_done(name, reason, results)
-                self.rfp.start(rfp_w, freq_hz=fhz, duty=duty, on_done=done, tick=nt)
+                if live:                                 # 이미 켜져 있음 — 처음부터 다시 켜지 않고 목표만(W-30 보완 E24)
+                    self.settle["rfp"] = now
+                    chg = {"freq_hz": fhz} if fhz is not None and fhz != was.get("rfpulse.freq_hz") else {}
+                    if duty is not None and duty != was.get("rfpulse.duty"):
+                        chg["duty"] = duty
+                    self.rfp.adjust(power_w=rfp_w, on_done=done, **chg)
+                else:
+                    self.rfp.start(rfp_w, freq_hz=fhz, duty=duty, on_done=done, tick=nt)
             if s.action == "POWER_START":
                 return "next"
         pend = []
@@ -2287,7 +2392,7 @@ class ProcessEngine:
             pend.append("dc")
         if rf_w > 0 and not self.rfc.reached:
             pend.append("rf")
-        if rfp_w > 0 and pw.get("rfp") is not True:
+        if rfp_w > 0 and (pw.get("rfp") is not True or "rfp" in self.settle):
             pend.append("rfpulse")
         if not pend:
             return "next"

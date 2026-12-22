@@ -684,3 +684,316 @@ def test_c17_heater_lock_not_held_while_taking_process_lock(tmp_path):
     r.run(40)
     assert not h.recipe_running
     assert not bad, "히터 잠금을 쥔 채 공정 잠금을 잡음"
+
+
+# ───────────────────────── D18~D20. 스레드·안전 엔진 ─────────────────────────
+def _alive(w):
+    return w._thread is not None and w._thread.is_alive()
+
+
+def test_d18_callback_exception_keeps_worker_alive():
+    """on_done 콜백 예외로 worker 스레드가 죽어 그 장비의 읽기·끄기가 모두 멈췄다."""
+    rig = Rig()
+    errs = []
+    rig.w.on_error = lambda where, e: errs.append((where, type(e).__name__))
+
+    def bad(res):
+        raise ValueError("콜백 오류(시험)")
+    rig.w.submit(Request("write", lambda s: None, name="x", on_done=bad))
+    rig.second(3)
+    assert _alive(rig.w) and rig.d.link_up
+    assert [e for e in errs if e[1] == "ValueError"], errs
+    rig.done()
+
+
+def test_d18_event_listener_exception_keeps_worker_alive():
+    rig = Rig()
+    errs = []
+    rig.w.on_error = lambda where, e: errs.append((where, type(e).__name__))
+    rig.w.on_event = lambda e: (_ for _ in ()).throw(KeyError("듣는 쪽 오류(시험)"))
+    t = rig.c.monotonic()
+    rig.sim.add_fault("disconnect", t, t + 1.0)                 # disconnected·connected 사건을 내게
+    rig.second(8)
+    assert _alive(rig.w) and rig.d.link_up
+    assert [e for e in errs if e[1] == "KeyError"], errs
+    rig.done()
+
+
+def test_d18_reset_input_failure_reconnects():
+    """응답 없음 뒤 입력 비우기(reset_input)가 실패하면 그 예외가 worker 를 죽였다 — 연결 끊김으로 다룬다."""
+    from v2.common.transport import TransportError
+    rig = Rig()
+    tr, orig, n = rig.w.transport, rig.w.transport.reset_input, []
+
+    def once():
+        if not n:
+            n.append(1)
+            raise TransportError("reset_input: 포트 사라짐(시험)")
+        return orig()
+    tr.reset_input = once
+
+    def fail(s):
+        raise RuntimeError("응답 형식 오류(시험)")
+    rig.w.submit(Request("write", fail, name="x"))
+    rig.second(6)
+    assert n and _alive(rig.w) and rig.d.link_up
+    rig.done()
+
+
+def test_d18_dead_worker_restarts_and_reports(tmp_path):
+    r = R(tmp_path, dict(FAST))
+    w = r.rig.workers["mfc"]
+    orig, n = w._execute, []
+
+    def once(req):
+        if not n:
+            n.append(req)
+            raise RuntimeError("worker 본체 오류(시험)")
+        return orig(req)
+    r.on(5, lambda: setattr(w, "_execute", once))
+    got = {}
+    r.on(25, lambda: got.update(alive=_alive(w), ready=w.ready))
+    r.run(26)
+    assert n and got == {"alive": True, "ready": True}, got
+    assert _hub(r, "THREAD_DIED"), "THREAD_DIED 사건 없음"
+
+
+def test_d19_backoff_grows_while_init_keeps_failing():
+    """포트만 열리면 재연결 성공으로 봐 1 s 간격으로 열고 닫기를 되풀이했다 — 연결 초기화까지 성공해야 성공."""
+    from v2.common.simdev import LineDevice
+    from v2.common.transport import SimTransport
+    from v2.common.worker import Worker
+    from v2.common.clock import VirtualClock
+    c = VirtualClock()
+    c.register()
+    tries = []
+
+    def init(sess):
+        tries.append(c.monotonic())
+        if len(tries) < 5:
+            raise RuntimeError("초기화 실패(시험)")
+    ev = []
+    w = Worker("dev", SimTransport(c, LineDevice("d", {"a": 1})), on_connect=init, on_event=lambda e: ev.append(e.kind))
+    w.start()
+    c.wait_until(60.0)
+    gaps = [round(b - a) for a, b in zip(tries, tries[1:])]
+    assert gaps == [1, 2, 4, 8], gaps
+    assert w.ready and w.backoff.outage_s() == 0.0              # 초기화까지 성공 → 간격 초기화
+    w.stop()
+    c.unregister()
+
+
+def test_d19_mute_device_reaches_long_outage():
+    from v2.common.simdev import LineDevice
+    from v2.common.transport import SimTransport
+    from v2.common.worker import Worker
+    from v2.common.clock import VirtualClock
+    c = VirtualClock()
+    c.register()
+    ev = []
+
+    def init(sess):
+        raise RuntimeError("초기화 실패(시험)")
+    w = Worker("dev", SimTransport(c, LineDevice("d", {"a": 1})), on_connect=init, long_outage_s=100.0,
+               on_event=lambda e: ev.append(e.kind))
+    w.start()
+    c.wait_until(300.0)
+    assert ev.count("long_outage") == 1, ev
+    w.stop()
+    c.unregister()
+
+
+def test_d20_rule_fallback_forgotten_at_new_run(tmp_path):
+    """규칙 조치 실패로 공정 출력 끄기를 대신한 표시가 다음 공정까지 남아, 다음 공정의 같은 실패를 대신 끄지 못했다."""
+    r = R(tmp_path, dict(FAST))
+    eng = r.rig.safety.engine
+    eng._fallback_done.add("S4")
+    r.on(3, r.cmd("PROCESS_START", {"row": MAIN_ROW}))
+    r.run(8)
+    assert r.results[0].ok
+    assert not eng._fallback_done
+
+
+# ───────────────────────── E21~E26. 공정 ─────────────────────────
+def _blk(t, **p):
+    return {"type": t, "params": p}
+
+
+def _start_blocks(r, blocks, at=3):
+    r.on(at, r.cmd("PROCESS_START", {"blocks": blocks}))
+
+
+def _hold_ms(r, value):
+    """Main 셔터 코일이 명령과 관계없이 value 에 머무는 상태 흉내(래더·솔레노이드). 돌려주는 함수를 부르면 푼다."""
+    orig = r.plc._step
+
+    def step(dt):
+        orig(dt)
+        r.plc.coils[A["ms"]] = value
+    r.plc._step = step
+    r.plc.coils[A["ms"]] = value
+    return lambda: setattr(r.plc, "_step", orig)
+
+
+def test_e21_resume_waits_until_shutter_reads_open(tmp_path):
+    """재개 때 셔터가 열렸는지 보지 않아, 닫힌 채 증착 시간이 갔다. 5 s 안에 안 열리면 멈춘 상태로 경고."""
+    r = R(tmp_path)
+    p = r.rig.process
+    _start_blocks(r, [_blk("main", sec=60, close=False)])
+    got = {}
+    r.on(20, r.cmd("PROCESS_PAUSE", {"no": "1", "revision": 1}))
+    r.on(24, lambda: got.update(free=_hold_ms(r, False), remain=p.remain_s()))
+    r.on(25, r.cmd("PROCESS_RESUME", {"revision": 1}))
+    r.on(28, lambda: got.update(mid=(p.paused is not None, p.remain_s())))
+    r.on(40, lambda: got.update(late=(p.paused is not None, p.remain_s())))
+    r.on(41, lambda: got["free"]())
+    r.on(50, lambda: got.update(ms=r.plc.coils[A["ms"]]))       # 포기한 열기가 나중에 셔터를 열지 않는다
+    r.on(51, r.cmd("PROCESS_RESUME", {"revision": 1}))
+    r.on(56, lambda: got.update(after=(p.paused is not None, r.plc.coils[A["ms"]], p.remain_s())))
+    r.run(130)
+    assert got["mid"] == (True, got["remain"]) and got["late"] == (True, got["remain"]), got
+    assert _hub(r, "RESUME_SHUTTER_NOT_OPEN")
+    assert got["ms"] is False
+    assert got["after"][0] is False and got["after"][1] is True and got["remain"] - 5 <= got["after"][2] <= got["remain"], got
+    assert [e.data["status"] for e in r.ev("run_end")] == ["done"]
+
+
+def test_e21_pause_close_failure_warns_and_is_resent(tmp_path):
+    """일시정지의 셔터 닫기가 PLC 끊김에 버려지면 멈춘 채 증착이 계속됐다 — 끄기 기억으로 닫고, 안 닫히면 경고."""
+    r = R(tmp_path)
+    _start_blocks(r, [_blk("main", sec=120, close=False)])
+    got = {}
+
+    def pause():
+        got["free"] = _hold_ms(r, True)                         # 닫기 명령이 먹지 않음
+        return r.rig.core.command("PROCESS_PAUSE", {"no": "1", "revision": 1})
+    r.on(20, pause)
+    r.on(32, lambda: got["free"]())
+    r.on(36, lambda: got.update(ms=r.plc.coils[A["ms"]], paused=r.rig.process.paused is not None))
+    r.run(40)
+    assert got["ms"] is False and got["paused"] is True
+    assert _hub(r, "PAUSE_SHUTTER_NOT_CLOSED")
+
+
+def test_e22_main_remaining_while_paused(tmp_path):
+    """일시정지 중 남은 시간을 바꾸면 멈춘 시간이 더해졌다."""
+    r = R(tmp_path)
+    p = r.rig.process
+    _start_blocks(r, [_blk("main", sec=300, close=False)])
+    got = {}
+    r.on(20, r.cmd("PROCESS_PAUSE", {"no": "1", "revision": 1}))
+    r.on(50, r.cmd("PROCESS_ADJUST", {"device": "process", "item": "main_remaining", "value": 40.0}))
+    r.on(52, lambda: got.update(paused=p.remain_s()))
+    r.on(80, r.cmd("PROCESS_RESUME", {"revision": 1}))
+    r.on(83, lambda: got.update(resumed=p.remain_s()))
+    r.run(140)
+    assert got["paused"] == 40 and 36 <= got["resumed"] <= 40, got
+
+
+def test_e22_main_remaining_rejected_when_block_changed(tmp_path):
+    r = R(tmp_path)
+    _start_blocks(r, [_blk("main", sec=10, close=False), _blk("wait", sec=5), _blk("main", sec=100, close=False)])
+    a = {"device": "process", "item": "main_remaining", "value": 500.0}
+    r.on(8, r.cmd("PROCESS_ADJUST", dict(a, value=12.0, no="1")))
+    r.when(lambda: r.rig.process.block is not None and r.rig.process.block.no == "2",
+           lambda: r.rig.core.command("PROCESS_ADJUST", dict(a, no="1")))
+    r.run(40)
+    assert r.results[1].reason is None and r.results[2].reason == "ADJUST_STALE", r.results
+    assert "process.main_remaining" not in r.rig.process.overrides
+
+
+def test_e23_resume_in_close_step_keeps_shutter_closed(tmp_path):
+    """'Main Shutter Close' 단계에서 멈췄다 재개하면 셔터를 다시 열었다."""
+    r = R(tmp_path)
+    p = r.rig.process
+    _start_blocks(r, [_blk("main", sec=10, close=True), _blk("wait", sec=60)])
+    seen = []
+    r.when(lambda: p.runner is not None and p.runner.step is not None and p.runner.step.message == "Main Shutter Close",
+           lambda: r.rig.core.command("PROCESS_PAUSE", {"no": "1", "revision": 1}))
+    r.when(lambda: p.paused is not None and r.c.monotonic() - p.paused["t0"] >= 5,
+           lambda: r.rig.core.command("PROCESS_RESUME", {"revision": 1}))
+    resumed = lambda: len(r.results) >= 3
+    r.rig.loop.tick_hooks.append(lambda t: resumed() and seen.append(r.plc.coils[A["ms"]]))
+    r.run(50)
+    assert [x.reason for x in r.results] == [None, None, None]
+    assert seen and not any(seen), "재개가 닫힌 셔터를 다시 엶"
+
+
+def test_e24_rfp_second_power_block_adjusts_without_restart(tmp_path):
+    """RF Pulse 가 켜진 채 두 번째 파워 켜기 블록 — START 를 처음부터 다시 해 출력이 끊겼다."""
+    r = R(tmp_path, {"RFPULSE_ENABLED": True})
+    p, rfp, sim = r.rig.process, r.rig.rfp, r.rig.sims["rfpulse"]
+    starts, off_seen = [], []
+    orig = rfp.start
+    rfp.start = lambda *a, **k: (starts.append(a), orig(*a, **k))[1]
+    _start_blocks(r, [_blk("gas_intro", ar=True, ar_flow=20.0, zero=False),
+                      _blk("power_on", rfp_power=100.0, rfp_freq_khz=20.0, rfp_duty=50, wait=True), _blk("wait", sec=10),
+                      _blk("power_on", rfp_power=150.0, rfp_freq_khz=20.0, rfp_duty=50, wait=True), _blk("wait", sec=10)])
+    second = lambda: p.block is not None and p.block.no in ("4", "5")
+    r.rig.loop.tick_hooks.append(lambda t: second() and off_seen.append(sim.out))
+    got = {}
+    r.when(lambda: p.block is not None and p.block.no == "5", lambda: got.update(set_w=rfp.set_w, target=p.rfp_target))
+    r.run(120)
+    assert len(starts) == 1, f"START 를 {len(starts)}번 함"
+    assert off_seen and all(off_seen)
+    assert got == {"set_w": 150.0, "target": 150.0}
+    assert r.ev("run_end")[0].data["status"] == "done"
+
+
+@pytest.mark.cascade
+@pytest.mark.parametrize("when", ["before", "during"])
+def test_e25_settle_uses_current_target(tmp_path, when):
+    """정착 판정이 레시피 원래 목표를 봐서, 공정 중 목표를 바꾸면 한도까지 기다렸다."""
+    r = R(tmp_path)
+    p, h = r.rig.process, r.rig.heater
+    now_target = lambda: float(h.proc.get("target") or 60.0)
+    h.casc.snapshot = lambda: {"active": True, "state": "tracking", "final": now_target(), "bias": 0.0}
+    _start_blocks(r, [_blk("heater_ramp", target_c=60.0, ramp_c_per_min=30.0), _blk("wait", sec=10),
+                      _blk("heater_settle", tol_c=2.0, sec=20.0, max_sec=200.0, fail_action="abort"), _blk("wait", sec=5)])
+    adj = r.cmd("PROCESS_ADJUST", {"device": "heater", "item": "target", "value": 80.0})
+    want = "2" if when == "before" else "3"
+    r.when(lambda: p.block is not None and p.block.no == want, adj)
+    r.rig.loop.tick_hooks.append(lambda t: setattr(r.plc, "T", now_target()))    # TC1 은 늘 지금 목표에 있음
+    r.run(150)
+    assert [x.reason for x in r.results] == [None, None]
+    ends = r.ev("run_end")
+    assert ends and ends[0].data["status"] == "done", ends
+
+
+def test_e26_shutter_closed_during_main_is_recorded(tmp_path):
+    """증착 중 셔터가 닫혀 있어도 아무 기록이 없었다 — 2 s 넘으면 경고, 닫혀 있던 초를 공정 기록에. 공정은 계속."""
+    r = R(tmp_path)
+    _start_blocks(r, [_blk("main", sec=60, close=False), _blk("main", sec=20, close=False)])
+    free = {}
+    r.on(20, lambda: free.update(f=_hold_ms(r, False)))
+    r.on(30, lambda: (free["f"](), r.plc.coils.__setitem__(A["ms"], True)))
+    r.run(130)
+    end = r.ev("run_end")[0].data
+    assert end["status"] == "done"
+    assert len(_hub(r, "SHUTTER_CLOSED_IN_MAIN")) == 1
+    assert 8 <= end["summary"]["shutterClosedSec"] <= 12, end["summary"]
+
+
+def test_e26_no_warning_for_normal_open_pause_resume(tmp_path):
+    r = R(tmp_path)
+    _start_blocks(r, [_blk("main", sec=40, close=True)])
+    r.on(15, r.cmd("PROCESS_PAUSE", {"no": "1", "revision": 1}))
+    r.on(30, r.cmd("PROCESS_RESUME", {"revision": 1}))
+    r.run(100)
+    assert not _hub(r, "SHUTTER_CLOSED_IN_MAIN") and not _hub(r, "PAUSE_SHUTTER_NOT_CLOSED")
+    assert r.ev("run_end")[0].data["summary"]["shutterClosedSec"] == 0
+
+
+def test_e26_paused_time_is_not_counted_as_closed(tmp_path):
+    """셔터가 닫힌 채로 멈췄다 재개하면 멈춘 시간까지 '닫혀 있던 초'에 들어가면 안 된다."""
+    r = R(tmp_path)
+    _start_blocks(r, [_blk("main", sec=60, close=False)])
+    free = {}
+    r.on(20, lambda: free.update(f=_hold_ms(r, False)))
+    r.on(26, r.cmd("PROCESS_PAUSE", {"no": "1", "revision": 1}))
+    r.on(28, lambda: free["f"]())
+    r.on(60, r.cmd("PROCESS_RESUME", {"revision": 1}))
+    r.run(150)
+    end = r.ev("run_end")[0].data
+    assert end["status"] == "done" and [x.reason for x in r.results if x is not None] == [None, None, None]
+    assert 4 <= end["summary"]["shutterClosedSec"] <= 8, end["summary"]

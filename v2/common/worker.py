@@ -8,17 +8,23 @@
   그 사이 tick 의 읽기가 끼어든다. 단계가 실패하거나 safety 가 오면 시퀀스 중단.
 - bench 모드(writes_allowed=False): write·safety 요청은 BENCH_READ_ONLY 로 즉시 거부.
 - 억제 구간(suppress): 예정된 무응답(예: 이온 게이지 필라멘트 전환) — 무응답을 실패로 세지 않는다.
-- 이벤트(on_event)와 요청 결과(on_done)는 worker 스레드에서 부른다 — 받는 쪽은 짧게 처리할 것.
+- 이벤트(on_event)와 요청 결과(on_done)는 worker 스레드에서 부른다 — 받는 쪽은 짧게 처리할 것. 거기서 난 예외는 on_error 로
+  알리고 계속한다. 본체가 예외로 끝나면 연결을 끊고 다시 시작한다(on_died).
 """
 from __future__ import annotations
 
 import itertools
+import logging
 from dataclasses import dataclass, field
 from enum import IntEnum
 from typing import Any, Callable, List, Optional
 
 from v2.common.clock import ClockQueue
+from v2.common.errsink import report_exc
 from v2.common.transport import Cancelled, CancelToken, CommandBlocked, ReadTimeout, Transport, TransportError
+
+log = logging.getLogger("chk")
+RESTART_PAUSE_S = 1.0          # 본체 예외로 끝난 worker 를 다시 시작하기 전 쉼(W-30 보완 D18)
 
 
 class Priority(IntEnum):
@@ -203,6 +209,10 @@ class Worker:
         self._thread = None
         self._seqs: List[Sequence] = []
         self.initializing = False      # 연결 직후 초기화(on_connect) 중
+        # W-30 보완 D18 — 콜백·듣는 쪽 예외는 worker 를 죽이지 않고 on_error(where, 예외)로, 본체 예외로 스레드가 끝나면 다시
+        # 시작하고 on_died(스레드 이름, 예외)로 알린다
+        self.on_error: Optional[Callable[[str, BaseException], None]] = None
+        self.on_died: Optional[Callable[[str, BaseException], None]] = None
 
     # ───────── 생명주기 ─────────
     def start(self) -> None:
@@ -259,7 +269,7 @@ class Worker:
     def submit_sequence(self, seq: Sequence) -> None:
         if not self.writes_allowed:
             if seq.on_done:
-                seq.on_done(seq.name, "BENCH_READ_ONLY", [])
+                self._call(seq.on_done, seq.name, "BENCH_READ_ONLY", [])
             return
         with self.clock.cond:
             self._seqs.append(seq)
@@ -277,7 +287,9 @@ class Worker:
             elif res.value is SEQ_DONE:                      # 단계가 일찍 끝냄(성공)
                 self._end_seq(seq, None)
             elif i + 1 < len(seq.steps):
-                self._queue_step(seq, i + 1, self.clock.monotonic() + seq.gap_s)
+                with self.clock.cond:                        # 취소(cancel_sequences)와 겹치지 않게 — 취소됐으면 넣지 않는다
+                    if not seq.finished:
+                        self._queue_step(seq, i + 1, self.clock.monotonic() + seq.gap_s)
             else:
                 self._end_seq(seq, None)
 
@@ -309,21 +321,65 @@ class Worker:
             if seq in self._seqs:
                 self._seqs.remove(seq)
         if seq.on_done:
-            seq.on_done(seq.name, reason, seq.results)
+            self._call(seq.on_done, seq.name, reason, seq.results)
 
     # ───────── 스레드 ─────────
     def _emit(self, kind: str, detail: str = "") -> None:
         if self.on_event:
-            self.on_event(WorkerEvent(self.name, kind, detail, self.clock.monotonic()))
+            self._call(self.on_event, WorkerEvent(self.name, kind, detail, self.clock.monotonic()), where="on_event")
 
     def _finish(self, res: Result) -> None:
         if res.request.on_done:
-            res.request.on_done(res)
+            self._call(res.request.on_done, res, where=f"on_done {res.request.name}")
 
-    def _call(self, fn, *a) -> None:
-        fn(*a)
+    def _call(self, fn, *a, where: str = "on_done") -> None:
+        """콜백 — 예외가 worker 스레드를 죽이지 않게(그 장비의 읽기·끄기가 모두 멈춘다, W-30 보완 D18)."""
+        try:
+            fn(*a)
+        except Exception as e:
+            report_exc(self.on_error, f"worker.{self.name}.{where}", e)
+
+    def _reset_input(self) -> bool:
+        """입력 비우기 — 실패하면(포트 사라짐 등) 끊김으로 보고 재연결."""
+        try:
+            self.transport.reset_input()
+            return True
+        except Exception as e:
+            if self.connected:
+                self._disconnect(f"입력 비우기 실패: {e}")
+            return False
 
     def _run(self) -> None:
+        """본체(_loop)가 예외로 끝나면 하던 요청을 실패로 마치고 연결을 끊은 뒤 다시 시작한다."""
+        while True:
+            try:
+                self._loop()
+                return
+            except Exception as e:
+                self._crashed(e)
+            if not self._stop:
+                self.clock.wait_until(self.clock.monotonic() + RESTART_PAUSE_S, lambda: self._stop)
+
+    def _crashed(self, e: BaseException) -> None:
+        with self.clock.cond:
+            req, self.inflight, self._cancel, self.initializing = self.inflight, None, None, False
+            self.clock.cond.notify_all()
+        log.error("worker %s 본체 예외 — 다시 시작", self.name, exc_info=e)
+        try:
+            if self.connected:
+                self._disconnect(f"worker 오류로 다시 시작: {type(e).__name__}")
+        except Exception as x:
+            self.connected = False
+            report_exc(self.on_error, f"worker.{self.name}.restart", x)
+        if req is not None:
+            now = self.clock.monotonic()
+            self._finish(Result(req, Status.FAIL, reason="LINK_DOWN", error=repr(e), started=now, finished=now))
+        if self.on_died is not None:
+            self._call(self.on_died, f"worker-{self.name}", e, where="on_died")
+        else:
+            report_exc(self.on_error, f"worker.{self.name}", e)
+
+    def _loop(self) -> None:
         while not self._stop:
             if not self.connected and self.clock.monotonic() >= self._next_attempt:
                 self._try_connect()
@@ -348,7 +404,6 @@ class Worker:
         was_outage = self.backoff.outage_s()
         self.connected = True
         self._streak = 0
-        self.backoff.on_success()
         self._emit("connected", f"단절 {was_outage:.1f}s 뒤" if was_outage else "")
         if self.on_connect:
             cancel = CancelToken(self.clock)
@@ -370,8 +425,9 @@ class Worker:
                     self.transport.reset_input()
                     sess = Session(self.transport, self.clock.monotonic() + self.connect_init_timeout_s, cancel)
                     self.on_connect(sess)
-            except Cancelled:
-                self.transport.reset_input()
+                self.backoff.on_success()      # 연결 초기화까지 됐을 때만 성공(W-30 보완 D19 — 포트만 열리고 응답이 없으면 간격을 늘린다)
+            except Cancelled:                  # 안전 요청이 초기화를 끊음 — 성공은 첫 정상 응답 때(_execute)
+                self._reset_input()
             except (TransportError, ReadTimeout) as e:
                 self._disconnect(f"연결 초기화 실패: {e}")
             except Exception as e:             # 드라이버 초기화 오류(형식·되읽기 불일치 등) — 끊고 다시
@@ -381,12 +437,16 @@ class Worker:
                     self._cancel = None
                     self.initializing = False
                     self.clock.cond.notify_all()
+        else:
+            self.backoff.on_success()
 
     def _disconnect(self, why: str) -> None:
         self.transport.close()
         self.connected = False
         delay = self.backoff.on_failure()
         self._next_attempt = self.clock.monotonic() + delay
+        if self.backoff.take_alert():
+            self._emit("long_outage", f"{self.backoff.outage_s():.0f}s")
         self._emit("disconnected", f"{why} — {delay:g}s 뒤 재연결")
 
     def _execute(self, req: Request) -> None:
@@ -413,13 +473,13 @@ class Worker:
             if req.confirms_link:
                 self._streak = 0
                 self.last_ok = self.clock.monotonic()
+                self.backoff.on_success()
         except Cancelled:
             res.status, res.reason = Status.CANCELLED, "CANCELLED"
-            self.transport.reset_input()
+            self._reset_input()
         except ReadTimeout as e:
             res.status, res.reason, res.error = Status.TIMEOUT, "DEVICE_NO_RESPONSE", str(e)
-            self.transport.reset_input()
-            if not self.suppressed():
+            if self._reset_input() and not self.suppressed():
                 self._streak += 1
                 self._emit("timeout", f"{req.name} 무응답 {self._streak}회")
                 if self._streak >= self.fail_streak:
@@ -430,7 +490,7 @@ class Worker:
         except Exception as e:      # 드라이버 오류(응답 형식 등)·가드가 막은 명령 — 연결은 유지
             res.status, res.error = Status.FAIL, repr(e)
             res.reason = "COMMAND_BLOCKED" if isinstance(e, CommandBlocked) else "DEVICE_REJECTED"
-            self.transport.reset_input()
+            self._reset_input()
         finally:
             with self.clock.cond:
                 self.inflight, self._cancel = None, None

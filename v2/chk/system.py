@@ -286,6 +286,9 @@ class ChkSystem:
         # 삼키던 예외(W-29 N) — 듣는 쪽·사건 전달·명령 처리: traceback 로그 + error 사건(같은 곳은 처음·REPORT_EVERY 번마다)
         for obj in (self.dc, self.core, self.heater, self.safety.engine, self.process):
             obj.on_error = self._soft_error
+        for w in self.workers.values():                   # W-30 보완 D18 — 콜백 예외는 알리고 계속, 본체 예외면 다시 시작
+            w.on_error = self._soft_error
+            w.on_died = lambda name, e: self.thread_died(name, e, restarted=True)
         g = self._guarded
         self.loop = TickLoop(clock, self.bus, [_named("recorder.put_row", lambda row: g("recorder.put_row", self.recorder.put_row, row)),
                                                _named("safety.on_row", lambda row: g("safety.on_row", self.safety.on_row, row)),
@@ -507,13 +510,13 @@ class ChkSystem:
         if act:
             self.safety.output_off(f"1초 처리 멈춤({why})", "TICK_STALLED")
 
-    def thread_died(self, name: str, exc: Optional[BaseException]) -> None:
+    def thread_died(self, name: str, exc: Optional[BaseException], restarted: bool = False) -> None:
         """처리하지 않은 스레드 예외(W-27 C — watchdog.install_excepthooks). tick·safety-* 이고 출력이 켜져 있으면 공정 출력 끄기
         (W-30 B — 예전 ALL STOP). 출력이 없으면 error 사건·로그만."""
         f, ln = exc_where(exc) if exc is not None else ("", 0)
         ctrl = name in STOP_THREADS or name.startswith("safety-")
         act = ctrl and self.outputs_on()                                  # W-30 B — 출력이 켜져 있을 때만 공정 출력 끄기
-        tail = "" if not ctrl else (". 공정 출력 끄기" if act else ". 켜진 출력이 없어 끄지 않음")
+        tail = (". 다시 시작함" if restarted else "") if not ctrl else (". 공정 출력 끄기" if act else ". 켜진 출력이 없어 끄지 않음")
         self._sysev("thread_died", "THREAD_DIED",
                     f"스레드 {name} 가 처리하지 않은 예외로 끝남 {type(exc).__name__}: {exc} ({f}:{ln}){tail}", "error",
                     thread=name, file=f, line=ln, outputOff=act)

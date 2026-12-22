@@ -175,7 +175,8 @@ class ChkCore:
             return p.clear()
         if kind == "PROCESS_ADJUST":
             src = a.get("source") or ("local" if source == Source.HMI else "web")
-            return self._why(p, lambda: p.adjust(str(a.get("device") or ""), str(a.get("item") or ""), a["value"], src, by=by))
+            return self._why(p, lambda: p.adjust(str(a.get("device") or ""), str(a.get("item") or ""), a["value"], src, by=by,
+                                                  no=a.get("no")))
         if kind in ("PROCESS_SKIP", "PROCESS_PAUSE", "PROCESS_RESUME", "PROCESS_EDIT"):
             src = "local" if source == Source.HMI else "web"
             if kind == "PROCESS_SKIP":
