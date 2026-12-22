@@ -1,11 +1,11 @@
 {
  "what": "챔버K v2 노트북 로컬 화면(vanam-process hmi/ — W-7)",
  "vanamProcess": {
-  "commit": "311830c53e3c348c51661ebc3e37f5437596d365",
+  "commit": "da4e61dff9022ce98c92b1f58a14d59b00798ea9",
   "branch": "chk2-web",
   "clean": true
  },
- "builtAt": "2026-12-16T06:45:43.637Z",
+ "builtAt": "2026-12-22T05:20:15.418Z",
  "esbuild": "0.28.2",
  "tailwindcss": "4.3.3",
  "files": [
@@ -15,14 +15,14 @@
    "sha256": "c6d17bf722332bcfd7e58d497c31e315b329b097b1b49f0aea4e86e8cf6c215d"
   },
   {
-   "path": "assets/app-UAQ2TITE.js",
-   "bytes": 625802,
-   "sha256": "923edc2edfca1c7b20299791c0f0c73b8105187d31f5801a731c640a5ef4172c"
+   "path": "assets/app-F2J772NM.js",
+   "bytes": 631750,
+   "sha256": "72e49f9541d437cb599ba48279ae511bd910bdcdc800c5e9b62acfa0c1d2c144"
   },
   {
    "path": "index.html",
    "bytes": 351,
-   "sha256": "54f86b0d27fa3c9119a37e8465d57b34ab6370332dbc1ca218b3c49991515e1d"
+   "sha256": "3fc992948bfddd041e880577e39a2eab42719ea3e1369be034bf74bdcf1bc247"
   }
  ]
 }
