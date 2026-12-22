@@ -275,12 +275,32 @@ class DcDriver:
         """OFF 를 쓴 뒤 질의 금지 시간 동안의 측정은 실패가 아니라 suppressed — 연속 실패·끊김 판정에 넣지 않는다."""
         self.worker.suppress(self._last_write + self.gap_s + 0.1, "DC OFF 확인 중")
 
+    def cancel_start(self) -> None:
+        """대기·진행 중인 켜기 순서를 OUTP ON 전에 멈춘다(끄기는 보내지 않는다) — 정지가 시작된 순간에 부른다. 정지 순서가 DC 끄기에
+        닿기 전에 켜지지 않게(W-30 보완 H)."""
+        self._start_gen += 1
+        self.worker.cancel_sequences("dc:start")
+
+    def off_now(self) -> None:
+        """켜져 있을 수 있으면 OUTP OFF 를 바로 한 번 보낸다 — ALL STOP 을 누른 순간(v1 처럼). 확인과 다시 끄기는 표의 DC 끄기 단계가
+        한다 — PLC 가 답하지 않으면 그 단계까지 2 s 걸렸다(W-30 보완 H)."""
+        self.running = False
+        self.cancel_start()
+        if not self.maybe_on or not self.writes_allowed:
+            return
+
+        def off(s):
+            self._write(s, "OUTP OFF")
+            self.out = False
+            self._suppress_after_off()
+        self.worker.submit(Request("safety", off, name="dc:바로 끄기", deadline=self.clock.monotonic() + self.step_timeout_s,
+                                   confirms_link=False))
+
     def output_off_confirmed(self, on_done: Optional[Callable[[str, Optional[str], list], None]] = None,
                              where: str = "OFF") -> None:
         tries = self.cfg["DC_OFF_VERIFY_TRIES"]
         self.running = False
-        self._start_gen += 1                                 # 대기·진행 중인 켜기 순서는 OUTP ON 전에 멈춘다(W-30 보완 B3)
-        self.worker.cancel_sequences("dc:start")
+        self.cancel_start()                                  # 켜기가 뒤늦게 이기지 않게(W-30 보완 B3)
         answers = []
         superseded = []                                     # 이 OFF 뒤에 새 시작(start_output)이 출력의 주인이 됨
 

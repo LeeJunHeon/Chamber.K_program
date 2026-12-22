@@ -467,7 +467,7 @@ class ChkSafety:
         self.plc, self.mfc, self.dc, self.rfp, self.ig = plc, mfc, dc, rfp, ig
         self.engine = SafetyEngine(clock, build_rules(cfg), cfg, self._handlers(), process, on_event)
         self.engine.stop_steps = self.stop_steps
-        self.engine.before_off = self._heater_prep_cancel   # ALL STOP·공정 출력 끄기 맨 앞 — 히터 가스 준비 취소(W-30 보완 C10)
+        self.engine.before_off = self._before_off   # ALL STOP·공정 출력 끄기 맨 앞 — 아직 나가지 않은 켜기를 모두 취소(W-30 보완 C10·H)
         self.engine.bench = bench                 # bench 에서 BENCH_READ_ONLY 거부는 조치 실패가 아니다(5-14)
         self.engine.bench_info_rules = frozenset({"S41"})   # 종료 때 히터 RUN=0 — bench 에서는 보내지 않는 것이 정상
         self.engine.all_stop_steps = self.all_stop_steps
@@ -824,7 +824,9 @@ class ChkSafety:
     def all_stop_steps(self) -> List[Step]:
         p = self.process
         was_active = bool(p.active)                     # ALL STOP 을 받은 때 공정이 돌고 있었나(v1 공정 정지 순서)
-        fil = lambda: bool(self.ig.last and self.ig.last.filament) or p.filament_by_process
+        # 점화 중(A 를 보냈고 아직 켜짐이 읽히지 않음)도 켜진 것으로 — 화면에서 켠 직후의 ALL STOP 뒤에 켜진 채 남았다(W-30 보완 H)
+        fil = lambda: bool(getattr(self.ig, "maybe_on", False) or (self.ig.last and self.ig.last.filament)
+                           or p.filament_by_process)
         return self._steps(SR.ALL_STOP_SEQUENCE,
                            {"1": lambda: p.heater_recipe_running, "2": lambda: p.active or p.state == "STOPPING", "6": lambda: was_active, "7": fil},
                            {})
@@ -850,9 +852,35 @@ class ChkSafety:
             h._flush()
         return why
 
+    def _before_off(self, why: str) -> None:
+        """ALL STOP·공정 출력 끄기를 누른 순간 — 끄는 단계가 그 장비에 닿기 전에 켜지지 않게, 아직 나가지 않은 켜기를 먼저 버린다.
+        Filament 는 여기서만: STOP·중단은 공정이 켠 것을 맨 앞 단계에서 끄고, 사람이 켠 것은 건드리지 않는다.
+        ALL STOP 은 DC·RF Pulse 끄기도 바로 한 번 보낸다(확인은 표의 단계가): 표에서는 PLC·MFC 단계를 기다린 뒤라 RF Pulse 가 5 s
+        넘게 켜져 있었다. v1 은 순서만 같고 기다리지 않는다. 공정 출력 끄기는 표가 이미 기다리지 않고 보낸다."""
+        self.cancel_starts(("ig", self.ig))
+        if self.engine.stopping == "all_stop":
+            self._each((("dc", self.dc), ("rfpulse", self.rfp)), "off_now", "정지 앞 바로 끄기")
+        self._heater_prep_cancel(why)
+
+    def cancel_starts(self, *more) -> None:
+        """DC·RF Pulse·유량·셔터·가스 밸브·RF 켜기 중 아직 나가지 않은 것을 취소(W-30 보완 H)."""
+        self._each((("dc", self.dc), ("rfpulse", self.rfp), ("mfc", self.mfc), ("plc", self.plc)) + more, "cancel_start",
+                   "정지 앞 켜기 취소")
+
+    def _each(self, devs, method: str, what: str) -> None:
+        """장비마다 따로 — 하나가 실패해도 나머지는 한다."""
+        for name, d in devs:
+            fn = getattr(d, method, None)
+            if fn is None:
+                continue
+            try:
+                fn()
+            except Exception as e:
+                self.engine._internal(method, e, rule=name, text=what)
+
     def _heater_prep_cancel(self, why: str) -> None:
-        """ALL STOP·공정 출력 끄기 맨 앞(W-30 보완 C10) — 히터 가스 준비 뒤 켜기를 지우고 준비를 취소한다. 잠금을 못 잡아도
-        켜기 예약(pending)은 먼저 지운다(대입 하나)."""
+        """히터 가스 준비 뒤 켜기를 지우고 준비를 취소한다(W-30 보완 C10). 잠금을 못 잡아도 켜기 예약(pending)은 먼저 지운다
+        (대입 하나)."""
         h = self.heater
         if h is None or not hasattr(h, "cancel_for_stop"):
             return
@@ -923,6 +951,8 @@ class ChkSafety:
                 cur = max(0, cur - step)
                 plc.rf_set_dac(cur)
                 self.clock.wait_until(self.clock.monotonic() + 0.5)
+                if plc.rf_dac_now == 0:                    # 그 사이 ALL STOP·공정 출력 끄기가 0 으로 — 남은 단계는 필요 없다
+                    break
             plc.rf_set_dac(0, on_done=_req(done))          # 한도를 넘었으면 즉시 0
 
         def coils_off(names):

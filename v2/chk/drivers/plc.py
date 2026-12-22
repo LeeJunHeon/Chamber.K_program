@@ -92,6 +92,7 @@ BY_LABEL = {"web": "웹", "hmi": "노트북", "process": "공정", "safety": "�
 # 건드리지 않는다). 공정 출력은 시간 제한 없이, 나머지 버튼 코일(펌프·MV·Vent·Door …)은 끄기를 낸 지 ALL_STOP_RESEND_SEC 안에
 # 다시 쓸 수 있었을 때만 — 넘으면 끄지 않고 알린다(사용자 결정).
 PROCESS_OFF = ("ms", "s1", "s2", "ar_valve", "o2_valve", "rf_dac", "rf_dac_enable", "heater_run")
+PROCESS_OPEN = ("ms", "s1", "s2", "ar_valve", "o2_valve")             # 그중 여는 것(cancel_start)
 OFF_RESEND_PERIOD_S = 1.0
 OFF_ANNOUNCE_AFTER_S = 1.5         # 쓰기가 성공했는데 이만큼 지나도 꺼짐이 읽히지 않으면 남은 것으로 알린다
 # 히터 설정 레지스터 되읽기 확인(W-30 보완 C15) — 지령과 되읽은 값이 HREG_MISMATCH_S 넘게 다르면 다시 쓰고(HREG_REWRITES 회),
@@ -206,6 +207,7 @@ class PlcDriver:
         self._wd = 0
         self._rf_set_w: Optional[float] = None
         self._rf_enabled = False
+        self.rf_dac_now: Optional[int] = None   # D00040 의 마지막 값(쓴 것·읽은 것 중 뒤) — 램프다운 쓰기가 올리지 않게(W-30 보완 H)
         self._rf_gen = 0               # RF 끄기 세대(W-23 H4) — 끄기·ALL STOP·램프다운 때 +1, 그 전에 만든 DAC 쓰기는 늦게 실행돼도 버린다
         self._outage_since: Optional[float] = None
         self._outage_dumped = False
@@ -409,6 +411,7 @@ class PlcDriver:
                                "PLC_RESTARTED")
                     self.dump_blackbox("plc_restarted")
                     self.submit_write("재기동 뒤 히터 한계값·마커", self._init_writes, kind="write")
+        self.rf_dac_now = int(poll.regs[_ADDR["rf_dac"].addr])
         if self._first_poll:
             self._first_poll = False
             self._rf_enabled = bool(poll.values.get("rf.dac_enable"))     # 내부 상태를 실제 M00200 으로(v1 종료 흔적 포함)
@@ -627,7 +630,7 @@ class PlcDriver:
             try:
                 if n == "rf_dac":
                     c.write_reg(_ADDR["rf_dac"].addr, 0)
-                    self._rf_set_w = 0.0
+                    self.rf_dac_now, self._rf_set_w = 0, 0.0
                 else:
                     self._wc(c, _ADDR[n].addr, False, b)
                     if n == "rf_dac_enable":
@@ -928,6 +931,15 @@ class PlcDriver:
         """RF 끄기 세대 +1 — 이 뒤에 실행되는, 그 전에 만든 DAC 쓰기(값 > 0 이면 M00200 을 다시 켬)는 버린다(W-23 H4)."""
         self._rf_gen += 1
 
+    def cancel_start(self) -> None:
+        """아직 쓰지 않은 셔터·가스 밸브 열기와 RF 쓰기를 버린다(끄기는 쓰지 않는다) — 정지가 시작된 순간에 부른다. 정지 순서는 셔터·밸브를
+        차례로 닫으므로, 끊겼다 돌아온 PLC 에서 줄 서 있던 켜기가 그보다 먼저 실행될 수 있다(W-30 보완 H). 히터 RUN 은 여기서
+        건드리지 않는다 — 공정 STOP 은 사람이 켠 히터를 그대로 두고, ALL STOP·공정 출력 끄기는 히터 쪽에서 취소한다."""
+        with self._off_lock:
+            for n in PROCESS_OPEN:
+                self._gen[n] += 1
+        self._rf_kill()
+
     def _rf_stale(self, gen: int, what: str) -> bool:
         if gen == self._rf_gen:
             return False
@@ -947,8 +959,10 @@ class PlcDriver:
             if dac > 0 and not self._rf_enabled:
                 self._wc(c, _ADDR["rf_dac_enable"].addr, True, by)
                 self._rf_enabled = True
+                if self._rf_stale(gen, f"RF {watts} W"):          # 두 쓰기 사이에 정지가 나왔으면 값은 쓰지 않는다(W-30 보완 H)
+                    return
             c.write_reg(_ADDR["rf_dac"].addr, dac)
-            self._rf_set_w = float(watts)
+            self.rf_dac_now, self._rf_set_w = dac, float(watts)
         self.submit_write(f"RF={watts}W(DAC {dac})", fn, on_done=on_done)
 
     def rf_off(self, on_done=None, by: str = "app") -> None:
@@ -969,12 +983,16 @@ class PlcDriver:
             if counts > 0 and not self._rf_enabled:
                 self._wc(c, _ADDR["rf_dac_enable"].addr, True, by)
                 self._rf_enabled = True
+                if self._rf_stale(gen, f"DAC {counts}"):          # 두 쓰기 사이에 정지가 나왔으면 값은 쓰지 않는다(W-30 보완 H)
+                    return
             c.write_reg(_ADDR["rf_dac"].addr, counts)
+            self.rf_dac_now = counts
         self.submit_write(f"RF DAC={counts}", fn, on_done=on_done)
 
     def rf_set_dac(self, counts: int, on_done=None) -> None:
         """RF DAC 원시값(램프다운 단계용, safety 우선순위). enable 은 건드리지 않는다. 램프다운이 시작되면 그 전에 만든
-        제어 루프 DAC 쓰기는 버린다(세대 +1 — W-23 H4)."""
+        제어 루프 DAC 쓰기는 버린다(세대 +1 — W-23 H4). 내리기 전용 — 지금 값보다 크게 쓰지 않는다(정지 중 램프다운 단계가
+        ALL STOP·공정 출력 끄기의 0 뒤에 실행돼 다시 올리던 것, W-30 보완 H)."""
         counts = max(0, int(counts))
         self._rf_kill()
         if counts == 0:                              # 0 은 끄기 — 기억(W-30 보완 A1)
@@ -982,7 +1000,9 @@ class PlcDriver:
             return
 
         def fn(s):
-            self._client(s).write_reg(_ADDR["rf_dac"].addr, counts)
+            v = counts if self.rf_dac_now is None else min(counts, self.rf_dac_now)
+            self._client(s).write_reg(_ADDR["rf_dac"].addr, v)
+            self.rf_dac_now = v
         self.submit_write(f"RF DAC={counts}", fn, kind="safety", on_done=on_done)
 
     def coils_off(self, names, on_done=None, by: str = "safety") -> None:
@@ -1045,6 +1065,7 @@ class PlcDriver:
                 if w("히터 RUN=0", self._wc, c, _ADDR["heater_run"].addr, False, by):
                     ok("heater_run")
             if w("D00040=0", c.write_reg, _ADDR["rf_dac"].addr, 0):
+                self.rf_dac_now = 0
                 ok("rf_dac")
             if w("M00200=0", self._wc, c, _ADDR["rf_dac_enable"].addr, False, by):
                 self._rf_enabled = False

@@ -931,10 +931,13 @@ class ProcessEngine:
                 self._set_state("STOPPING")
 
     def _halt(self, cancel_runner: bool = True, heater: bool = True) -> None:
+        """공정이 멈추는 모든 길(STOP·중단·ALL STOP·공정 출력 끄기·행 끝)이 지난다 — 공정 잠금 안이라 이 뒤로는 공정이 새로 켜지 않는다."""
         if self.runner is not None and cancel_runner:
             self.runner.cancel()
         self.dcc.stop()
         self.rfc.stop()
+        if self.safety is not None:
+            self.safety.cancel_starts()                  # 이미 낸 켜기 중 아직 장비로 나가지 않은 것(W-30 보완 H)
         self.settle_track = None
         if self.paused is not None:
             self._end_pause(self.clock.monotonic(), resumed=False)

@@ -20,6 +20,7 @@ import re
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from v2.common.transport import Cancelled
 from v2.common.worker import Request, Result, Worker
 
 QUERY_COMMANDS = frozenset({"E", "F", "G", "H"})       # 질의 [IG p.53-54] — G·H 는 게이지 A·B(bench 설정 읽기)
@@ -227,6 +228,7 @@ class IgDriver:
         self._b_try: Optional[float] = None             # 마지막 B 시도(보냄·실패) 시각
         self._b_inflight = False
         self._off_resends = 0
+        self.maybe_on = False                           # 켜져 있을 수 있음 — A 를 보내기 직전부터 꺼짐이 읽힐 때까지(DC·RF Pulse 와 같게)
         worker.on_connect = self._identify
 
     def _emit(self, kind: str, detail: str, reason: Optional[str] = None, ok: Optional[bool] = None) -> None:
@@ -246,11 +248,13 @@ class IgDriver:
                                    name=f"ig:{ch}"))
 
     # ───────── 읽기 ─────────
-    def _write(self, session, ch: str, allowed) -> None:
+    def _write(self, session, ch: str, allowed, alive: Optional[Callable[[], bool]] = None) -> None:
         self.check_command(ch, allowed)
         ready = self._last_char + self.char_gap_s
         if ready > self.clock.monotonic():                 # 앞 글자와 너무 붙지 않게(평소에는 걸리지 않는다)
             self.clock.sleep_until(min(ready, session.deadline))
+        if alive is not None and not alive():              # 기다리는 동안 정지가 나왔으면 보내지 않는다(W-30 보완 H)
+            raise Cancelled()
         session.write(ch.encode("ascii"))
         self._last_char = self.clock.monotonic()
 
@@ -289,6 +293,10 @@ class IgDriver:
             if self._off_resends:
                 self._emit("filament_off_kept", f"다시 보낸 B 뒤 Filament 꺼짐 확인({self._off_resends}회 다시 보냄)")
             self._want_off_since, self._off_resends = None, 0
+        if r.filament:
+            self.maybe_on = True
+        elif self._expect != "on":                       # 점화 중의 꺼짐은 아직 켜지기 전일 수 있다
+            self.maybe_on = False
         if r.filament and r.emission:
             if self.emission_since is None:
                 self.emission_since = self.clock.monotonic()
@@ -305,6 +313,13 @@ class IgDriver:
 
     def filament_off(self, on_done: Optional[Callable[[Result], None]] = None) -> None:
         self._filament("B", on_done)
+
+    def cancel_start(self) -> None:
+        """아직 보내지 않은 A(재점등 금지 시간·끊김으로 미뤄 둔 켜기)를 버린다(끄기는 보내지 않는다) — 정지가 시작된 순간에 부른다.
+        이미 보낸 A 는 정지 순서의 끄기가 B 로 끈다(W-30 보완 H)."""
+        if self._expect == "on" and not self._sent:
+            self._fil_gen += 1
+            self._finish("on", False, "정지로 취소")
 
     def _filament(self, ch: str, on_done) -> None:
         now = self.clock.monotonic()
@@ -327,10 +342,12 @@ class IgDriver:
                                                  else self.cfg["IG_FILAMENT_OFF_TIMEOUT_SEC"])
 
         def fn(session):
-            if gen != self._fil_gen:                     # 뒤에 다른 Filament 요청이 나옴 — 미뤄 둔 A 를 B 뒤에 보내지 않는다
-                self._emit("filament_dropped", f"뒤에 나온 Filament 요청 때문에 {ch} 를 보내지 않음")
+            if gen != self._fil_gen:                     # 뒤에 다른 Filament 요청·정지가 나옴 — 미뤄 둔 A 를 그 뒤에 보내지 않는다
+                self._emit("filament_dropped", f"뒤에 나온 Filament 요청이나 정지 때문에 {ch} 를 보내지 않음")
                 return
-            self._write(session, ch, FILAMENT_COMMANDS)
+            if ch == "A":
+                self.maybe_on = True                     # 부분 전송도 켜질 수 있다 — 보내기 직전에
+            self._write(session, ch, FILAMENT_COMMANDS, lambda: gen == self._fil_gen)
             t = self.clock.monotonic()
             self._sent = True
             self._e_block_until = t + self.e_block_s

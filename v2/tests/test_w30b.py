@@ -14,6 +14,7 @@ import pytest
 
 from v2.chk.sim.plc_sim import A
 from v2.common.worker import Request
+from v2.tests import test_fault_matrix as FM
 from v2.tests.test_plc_driver import Rig
 from v2.tests.test_process_engine import FAST, R, SHORT
 
@@ -1860,3 +1861,232 @@ def test_all_stop_turns_filament_off_even_when_another_step_fails(tmp_path, how,
     r.run(150)
     assert lit["v"] is True
     assert r.rig.sims["ig"].filament is False
+
+
+# ───────────────────────── H 표(test_fault_matrix)에서 찾은 것 ─────────────────────────
+H_CFG = dict(FAST, RFPULSE_ENABLED=True, IG_ENABLED=True, GAS_STABILIZE_SEC=5.0, DC_RAMP_STEP_A=0.05, RF_RAMP_STEP_W=20.0,
+             RF_RAMP_DOWN_STEP_COUNTS=100, RF_REFP_ABORT_THRESHOLD=10.0, RF_CAL_GAIN=1.0, RF_CAL_OFFSET=0.0)
+
+
+def _powered(r, supply):
+    """MAIN 60 s 공정 — 파워는 DC·RF·RF Pulse 중 하나."""
+    _start_blocks(r, FM.BLOCKS[{"rfpulse": "rfp"}.get(supply, supply)][:-1] + [_blk("main", sec=60)])
+
+
+def _on(r, supply):
+    return r.rig.sims[supply].out
+
+
+def _watch_power(r, supply):
+    """켜짐이 바뀐 (시각, 값) — 0.05 s 마다."""
+    log, run = [], [True]
+
+    def loop():
+        while run[0]:
+            v = bool(_on(r, supply))
+            if not log or log[-1][1] != v:
+                log.append((r.c.monotonic(), v))
+            r.c.wait_until(r.c.monotonic() + 0.05)
+    r.c.start_thread(loop, "watch-power")
+    return log, run
+
+
+@pytest.mark.parametrize("dev,kind", [(None, None), ("plc", "no_response"), ("mfc", "disconnect")])
+@pytest.mark.parametrize("supply", ["dc", "rfpulse"])
+def test_h_all_stop_turns_power_off_at_once(tmp_path, supply, dev, kind):
+    """ALL STOP 의 DC·RF Pulse 끄기는 앞 단계(PLC·MFC)를 기다리지 않는다 — RF Pulse 는 5.5 s(MFC 끊김이면 14 s) 켜져 있었다."""
+    r = R(tmp_path, H_CFG)
+    _powered(r, supply)
+    log, run = _watch_power(r, supply)
+    out = {}
+
+    def press():
+        if dev:
+            _fault(r, dev, kind, 20)
+        out["t"] = r.c.monotonic()
+        r.rig.core.command("ALL_STOP", {})
+    r.when(lambda: _main(r) and _on(r, supply), press)
+    r.on(140, lambda: run.__setitem__(0, False))
+    r.run(145)
+    off = [t for t, v in log if not v and t >= out["t"]]
+    assert off and off[0] - out["t"] <= 0.5, (out, log)
+    assert log[-1][1] is False
+
+
+@pytest.mark.parametrize("after", [0.1, 0.4, 0.8, 1.2])
+@pytest.mark.parametrize("how", ["ALL_STOP", "output_off", "PROCESS_STOP"])
+def test_h_stop_during_rfpulse_start_never_turns_on(tmp_path, how, after):
+    """RF Pulse 켜기 순서(약 1.5 s) 중에 정지 — ALL STOP 의 RF Pulse 끄기는 맨 끝이라 그 사이에 켜졌다."""
+    r = R(tmp_path, H_CFG)
+    _powered(r, "rfpulse")
+    log, run = _watch_power(r, "rfpulse")
+
+    def press():
+        r.c.wait_until(r.c.monotonic() + after)
+        if how == "output_off":
+            r.rig.safety.output_off("시험")
+        else:
+            r.rig.core.command(how, {})
+    orig = r.rig.process.on_event
+
+    def on_event(e):
+        if e.kind == "state" and r.rig.process.state == "POWER_WAIT":
+            r.c.start_thread(press, "press")
+        orig(e)
+    r.rig.process.on_event = on_event
+    r.on(90, lambda: run.__setitem__(0, False))
+    r.run(95)
+    assert [v for _, v in log] == [False], log
+
+
+@pytest.mark.parametrize("how", ["ALL_STOP", "output_off"])
+@pytest.mark.parametrize("after", [0.1, 0.45, 0.6, 1.1])
+def test_h_rf_ramp_down_does_not_raise_power_after_all_stop(tmp_path, how, after):
+    """STOP 의 RF 램프다운(0.5 s 마다 한 단계) 중에 ALL STOP — 남은 램프다운 단계가 0 뒤에 D00040 을 다시 올렸다."""
+    r = R(tmp_path, H_CFG)
+    _powered(r, "rf")
+    seen, out = [], {}
+    orig = r.plc.respond
+
+    def respond(data, now):
+        ans = orig(data, now)
+        v = r.plc.regs[A["rf_dac"]]
+        if not seen or seen[-1][1] != v:
+            seen.append((r.c.monotonic(), v))
+            if out.get("stop") and "ramp" not in out and v < out["stop"]:
+                out["ramp"] = v
+                r.c.start_thread(press, "press")
+        return ans
+
+    def press():
+        r.c.wait_until(r.c.monotonic() + after)
+        out["t"] = r.c.monotonic()
+        r.rig.safety.output_off("시험") if how == "output_off" else r.rig.core.command("ALL_STOP", {})
+    r.plc.respond = respond
+    r.when(lambda: _main(r), lambda: (out.update(stop=r.plc.regs[A["rf_dac"]]), r.rig.core.command("PROCESS_STOP", {})))
+    r.run(120)
+    vals = [v for t, v in seen if t >= out["t"]]
+    zero = vals.index(0)
+    assert out["ramp"] > 0 and not any(vals[zero:]), (out, seen)
+
+
+@pytest.mark.parametrize("after", [0.1, 0.6, 2.0, 5.0])
+def test_h_all_stop_while_filament_is_lighting(tmp_path, after):
+    """화면에서 Filament 를 켠 직후(켜짐이 읽히기 전)의 ALL STOP — 꺼진 것으로 보고 끄기를 건너뛰어 켜진 채 남았다."""
+    r = R(tmp_path, H_CFG)
+
+    def go():
+        r.rig.core.command("IG_FILAMENT", {"on": True})
+        r.c.wait_until(r.c.monotonic() + after)
+        r.rig.core.command("ALL_STOP", {})
+    r.on(5, lambda: r.c.start_thread(go, "press"))
+    r.run(90)
+    assert r.rig.sims["ig"].filament is False
+
+
+def test_h_heater_off_keeps_process_flow_on(tmp_path):
+    """히터가 자기 가스를 그만둘 때 멈추는 것은 자기 채널의 켜기뿐 — 다른 채널의 유량 켜기는 그대로 나간다."""
+    r = R(tmp_path, H_CFG)
+    m, sim = r.rig.mfc, r.rig.sims["mfc"]
+    r.on(5, lambda: (m.set_channel(1, True), m.set_channel(2, True), m.cancel_start([1])))
+    r.run(20)
+    assert sim.on[:2] == [False, True]
+
+
+@pytest.mark.parametrize("how", ["ALL_STOP", "output_off"])
+def test_h_filament_on_waiting_for_relight_time_is_dropped(tmp_path, how):
+    """껐다 바로 켠 Filament 는 재점등 금지 시간만큼 기다린다 — 그 사이 정지했으면 시간이 지나도 켜지 않는다(꺼짐이 읽힌 뒤면 ALL STOP 이
+    끄기를 건너뛰어, 기다리던 켜기가 정지 뒤에 나갔다)."""
+    r = R(tmp_path, dict(H_CFG, IG_RELIGHT_LOCKOUT_SEC=40.0))
+    ig = r.rig.sims["ig"]
+    lit, orig, out = [], ig.respond, {}
+
+    def respond(data, now):
+        if data == b"A":
+            lit.append(r.c.monotonic())
+        return orig(data, now)
+    ig.respond = respond
+    r.on(5, r.cmd("IG_FILAMENT", {"on": True}))
+    r.on(20, r.cmd("IG_FILAMENT", {"on": False}))
+    r.on(22, r.cmd("IG_FILAMENT", {"on": True}))
+    r.on(40, lambda: (out.update(t=r.c.monotonic(), n=len(lit), read=r.rig.ig.last.filament),
+                      r.rig.safety.output_off("시험") if how == "output_off" else r.rig.core.command("ALL_STOP", {})))
+    r.run(120)
+    assert out["read"] is False and out["n"] == 1              # 꺼짐이 읽힌 뒤이고, 두 번째 켜기는 아직 기다리는 중
+    assert len(lit) == 1, (out, lit)
+    assert ig.filament is False
+
+
+@pytest.mark.parametrize("how", ["ALL_STOP", "output_off", "PROCESS_STOP"])
+def test_h_rf_stop_between_enable_and_value(tmp_path, how):
+    """RF 첫 켜기는 M00200(출력 허용)과 D00040(값)을 한 요청에서 차례로 쓴다 — 그 사이에 정지했으면 값은 쓰지 않는다."""
+    r = R(tmp_path, H_CFG)
+    vals, out, orig = [], {}, r.plc.respond
+
+    def respond(data, now):
+        ans = orig(data, now)
+        if r.plc.coils[A["rf_dac_enable"]] and "t" not in out:
+            out["t"], out["v"] = r.c.monotonic(), r.plc.regs[A["rf_dac"]]
+            r.rig.safety.output_off("시험") if how == "output_off" else r.rig.core.command(how, {})
+        vals.append(r.plc.regs[A["rf_dac"]])
+        return ans
+    r.plc.respond = respond
+    _powered(r, "rf")
+    r.run(70)
+    assert out["v"] == 0 and max(vals) == 0, (out, max(vals))
+    assert not r.plc.coils[A["rf_dac_enable"]]
+
+
+@pytest.mark.parametrize("how", ["ALL_STOP", "output_off", "PROCESS_STOP", "HEATER_OFF"])
+def test_h_flow_on_waiting_for_its_turn_is_not_sent_after_stop(tmp_path, how):
+    """유량 켜기(L0)가 명령 간격을 기다리는 동안 정지 — 기다린 뒤 보내기 직전에 다시 보지 않아 정지 뒤에 유량이 켜졌다.
+    HEATER_OFF 는 히터가 가스를 준비하던 중."""
+    r = R(tmp_path, H_CFG)
+    m = r.rig.mfc
+    out, sent = {}, []
+    orig_gap, orig_send = m._wait_gap, m._send
+
+    def send(session, cmd, *a):
+        out["cmd"] = cmd
+        orig_send(session, cmd, *a)
+        if cmd.startswith("L0") and "1" in cmd[2:]:
+            sent.append((r.c.monotonic(), cmd))
+
+    def gap():
+        if out.get("cmd", "").startswith("L0") and "1" in out["cmd"][2:] and "t" not in out:
+            out["t"] = r.c.monotonic()
+            r.rig.safety.output_off("시험") if how == "output_off" else r.rig.core.command(how, {})
+        orig_gap()
+    m._send, m._wait_gap = send, gap
+    if how == "HEATER_OFF":
+        r.on(3, r.cmd("HEATER_ON", {"value": 60.0, "use_ar": True, "ar_flow": 20.0, "wp_mtorr": 5.0}))
+    else:
+        _powered(r, "dc")
+    r.run(60)
+    assert "t" in out and sent == [], (out, sent)
+    assert not any(r.rig.sims["mfc"].on)
+
+
+def test_h_valve_open_waiting_in_line_is_dropped_by_stop(tmp_path):
+    """PLC 가 바빠 줄 서 있던 가스 밸브 열기 — STOP 뒤에 실행되지 않는다(밸브 닫기는 정지 순서의 맨 끝이라 그 사이에 열렸다)."""
+    r = R(tmp_path, H_CFG)
+    opened, out = [], {}
+    orig, orig_event = r.plc.respond, r.rig.process.on_event
+
+    def respond(data, now):
+        ans = orig(data, now)
+        if r.plc.coils[A["ar_valve"]]:
+            opened.append(r.c.monotonic())
+        return ans
+
+    def on_event(e):
+        if e.kind == "state" and r.rig.process.state == "GAS_INTRO":     # 밸브 열기를 내기 직전 — PLC worker 를 3 s 붙잡는다
+            r.rig.workers["plc"].submit(Request("safety", lambda s: s.clock.wait_until(s.clock.monotonic() + 3.0), name="block",
+                                                exec_timeout_s=4.0))
+            out["t"] = r.c.monotonic()
+        orig_event(e)
+    r.plc.respond, r.rig.process.on_event = respond, on_event
+    _powered(r, "dc")
+    r.when(lambda: "t" in out and r.c.monotonic() >= out["t"] + 1.0, r.cmd("PROCESS_STOP"))
+    r.run(60)
+    assert "t" in out and opened == [], (out, opened[:3])

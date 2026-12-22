@@ -1150,6 +1150,7 @@ class Atmosphere:
         if self.state == self.IDLE:
             return False
         self.state, self.runner = self.IDLE, None
+        self.mfc.cancel_start(self.channels)              # 이미 낸 유량 켜기 중 아직 나가지 않은 것(W-30 보완 H)
         self._msg("info", f"[가스] 취소: {reason}")
         return True
 
@@ -1157,6 +1158,7 @@ class Atmosphere:
         if self.state in (self.IDLE, self.RELEASING):
             return
         self.state = self.RELEASING
+        self.mfc.cancel_start(self.channels)              # 해제의 유량 끄기는 다음 처리(1 s 안)에 나간다 — 그 앞에 켜지지 않게(W-30 보완 H)
         self._msg("info", f"[가스] 해제: {reason}")
         self.runner = StepRunner(self.clock, build_gas_release_steps(self.channels, self.buttons), self.mfc, self.plc,
                                  name="heater_gas_release", continue_on_fail=True)

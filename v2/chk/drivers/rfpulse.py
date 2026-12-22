@@ -116,7 +116,9 @@ class RfPulseDriver:
         return self.read_plan.alternate
 
     # ───────── 한 번 주고받기 ─────────
-    def _x(self, session, cmd: int, data: bytes = b"", timeout_s: Optional[float] = None) -> bytes:
+    def _x(self, session, cmd: int, data: bytes = b"", timeout_s: Optional[float] = None,
+           ready_to_send: Optional[Callable[[], None]] = None) -> bytes:
+        """ready_to_send: 명령 간격을 기다린 뒤 보내기 직전에 부른다 — 그 사이 정지가 나왔으면 Cancelled 를 던져 보내지 않게(W-30 보완 H)."""
         if cmd < 128 and not self.writes_allowed:
             raise RfpReadOnly(f"bench — 명령 {cmd} 보내지 않음")
         if cmd >= 128 and not self.writes_allowed and cmd not in BENCH_QUERIES:
@@ -124,6 +126,8 @@ class RfPulseDriver:
         ready = self._last + self.gap_s
         if ready > self.clock.monotonic():
             self.clock.sleep_until(ready)
+        if ready_to_send is not None:
+            ready_to_send()
         t_send = self.clock.monotonic()
         try:
             return aebus.transact(session, self.addr, cmd, data, self.q_timeout_s if timeout_s is None else timeout_s)
@@ -274,12 +278,14 @@ class RfPulseDriver:
             _, cmd, data, limit = item
             nb, st["nb"] = st["nb"], None
 
-            def fn(s):
+            def ready_to_send():
                 if alive is not None and not alive():
                     raise Cancelled()
                 if cmd == RF_ON:
                     self.maybe_on = True                 # 부분 전송도 켜졌을 수 있다 — 보내기 직전에(DC 와 같게)
-                return self._x(s, cmd, data, limit)
+
+            def fn(s):
+                return self._x(s, cmd, data, limit, ready_to_send)
             self.worker.submit(Request("write", fn, name=f"rfp:{name}:{cmd}",
                                        not_before=nb, exec_timeout_s=limit + self.gap_s + 0.2, confirms_link=True,
                                        on_done=lambda r: result(r)))
@@ -445,11 +451,26 @@ class RfPulseDriver:
         self._op("adjust", gen(), on_done)
 
     # ───────── RF OFF(안전) ─────────
+    def cancel_start(self) -> None:
+        """진행 중인 START 를 멈춘다(끄기는 보내지 않는다) — 다음 단계·RF ON 을 내지 않는다. 정지가 시작된 순간에 부른다: ALL STOP 의
+        RF Pulse 끄기는 맨 끝이라 그 사이에 켜졌다(W-30 보완 H)."""
+        self._start_gen += 1
+
+    def off_now(self) -> None:
+        """켜져 있을 수 있으면 RF OFF(1)를 바로 한 번 보낸다 — ALL STOP 을 누른 순간(v1 처럼). 확인과 다시 끄기는 표의 RF Pulse 끄기
+        단계가 한다 — 그 단계는 PLC·MFC 단계 뒤라 5 s 넘게 켜져 있었다(W-30 보완 H)."""
+        self.running = False
+        self.cancel_start()
+        if self.maybe_on and self.writes_allowed:
+            self.worker.submit(Request("safety", lambda s: self._exec(s, RF_OFF, b"", self.onoff_timeout_s), name="rfp:바로 끄기",
+                                       deadline=self.clock.monotonic() + self.onoff_timeout_s,
+                                       exec_timeout_s=self.onoff_timeout_s + self.gap_s + 0.2, confirms_link=True))
+
     def rf_off_confirmed(self, on_done: Optional[Callable[[Any], None]] = None, where: str = "OFF") -> None:
         """1 RF OFF(2.5 s) → CSR 0 → 162 로 출력 꺼짐 확인, 안 되면 한 번 더. CSR 1(Host 아님)이면 14 Host 뒤 다시 RF OFF
         (v1 _try_csr_recovery, RFpulse.py:595-606). 확인되지 않으면(무응답·마감 지남·끊김) 켠 적 있을 때 다시 시도(W-28 I)."""
         self.running = False
-        self._start_gen += 1                                     # 진행 중 START 는 다음 단계·RF ON 을 내지 않는다(W-30 보완 B4)
+        self.cancel_start()                                      # 켜기가 뒤늦게 이기지 않게(W-30 보완 B4)
 
         def fn(s):
             for attempt in (1, 2):
