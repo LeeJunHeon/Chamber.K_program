@@ -620,6 +620,92 @@ def test_c15_ladder_clamp_is_command_and_run_not_reasserted():
     rig.done()
 
 
+def _hreg_set(d, reg, raw):
+    if reg == "heater_sv":
+        d.heater_set_sv(raw / 10.0)
+    elif reg == "heater_pv_sel":
+        d.heater_set_pv_sel(raw)
+    else:
+        d.heater_set_reg(reg, raw)
+
+
+@pytest.mark.parametrize("fault", ["disconnect", "no_response"])
+@pytest.mark.parametrize("reg,first,then", [("heater_sv", 5000, 250), ("heater_sv2", 6000, 0), ("heater_mv_limit", 900, 500),
+                                            ("heater_ramp_rate", 5, 2), ("heater_pv_sel", False, True)])
+def test_c15_write_lost_in_outage_is_applied_after_reconnect(reg, first, then, fault):
+    """쓰는 순간 3 s 끊김 — 그 쓰기가 사라지고 다시 보내지 않았다(냉각 25 °C 쓰기를 잃고 500 °C 를 유지)."""
+    rig = Rig()
+    d, sim = rig.d, rig.sim
+    mem = sim.coils if reg == "heater_pv_sel" else sim.regs
+    sim.coils[A["heater_run"]] = sim.coils[A["heater_itl"]] = True
+    _hreg_set(d, reg, first)
+    rig.second(2)
+    assert mem[A[reg]] == first
+    now = rig.c.monotonic()
+    sim.add_fault(fault, now, now + 3.0)
+    _hreg_set(d, reg, then)
+    rig.second(20)
+    assert mem[A[reg]] == then, f"끊김에 사라진 {reg} 쓰기를 다시 보내지 않음({mem[A[reg]]})"
+    assert "heater_reg_mismatch" not in rig.kinds()
+    rig.done()
+
+
+def test_c15_cooling_step_lost_in_outage_does_not_keep_hot(tmp_path):
+    """히터 레시피의 냉각 스텝(25 °C)을 쓰는 순간 3 s 끊김 — 앞 스텝의 목표로 계속 뜨거웠다."""
+    r = R(tmp_path, dict(FAST))
+    plc, orig, hit = r.rig.plc, r.rig.plc.heater_set_sv, []
+
+    def sv(c, on_done=None):
+        if c <= 25.0 and r.rig.heater.recipe_running and r.rig.heater.recipe.idx == 1 and not hit:
+            hit.append(r.c.monotonic())
+            _drop_plc(r, 3.0)
+        return orig(c, on_done=on_done)
+    plc.heater_set_sv = sv
+    r.on(3, r.cmd("HEATER_RECIPE_RUN", {"name": "h", "steps": [{"target_c": 60.0, "ramp_c_per_min": 30, "soak_min": 0.1},
+                                                                {"target_c": 25.0, "ramp_c_per_min": 30, "soak_min": 5}]}))
+    r.run(260)
+    assert r.results[0].reason is None and hit, r.results
+    assert r.c.monotonic() - hit[0] > 15, "스텝이 바뀐 뒤 시간이 모자람(시험 설계)"
+    assert r.plc.regs[A["heater_sv"]] == 250, f"냉각 목표가 PLC 에 없음 {r.plc.regs[A['heater_sv']] / 10.0}"
+
+
+def test_c15_dac_clamp_survives_reconnect():
+    """재연결 때 D00018 이 운전 상한으로 돌아가 DAC 고정·포화 클램프가 풀렸다 — 고정·클램프 값이 지령이다."""
+    rig = Rig()
+    d, sim = rig.d, rig.sim
+    d.heater_set_reg("heater_mv_limit", 700)
+    rig.second(2)
+    seen = []
+    orig = sim._step
+
+    def step(dt):
+        orig(dt)
+        seen.append(sim.regs[A["heater_mv_limit"]])
+    sim._step = step
+    now = rig.c.monotonic()
+    sim.add_fault("disconnect", now, now + 4.0)
+    rig.second(15)
+    assert d.link_up and seen and set(seen) == {700}, f"재연결 뒤 클램프가 풀림 {sorted(set(seen))}"
+    assert "heater_config_mismatch" not in rig.kinds()
+    rig.done()
+
+
+def test_c15_new_limit_setting_is_not_undone_by_remembered_value():
+    """운전 상한으로 되돌려 둔 D00018 은 '지금 설정'이 지령이다 — 낮춘 설정을 예전 기억이 되돌리면 안 된다."""
+    rig = Rig()
+    d, sim = rig.d, rig.sim
+    d.heater_set_reg("heater_mv_limit", 700)                     # 클램프
+    rig.second(2)
+    d.heater_set_reg("heater_mv_limit", int(rig.cfg["HEATER_MV_LIMIT"]))      # 운전 상한으로 되돌림
+    rig.second(2)
+    rig.cfg["HEATER_MV_LIMIT"] = 1000
+    now = rig.c.monotonic()
+    sim.add_fault("disconnect", now, now + 2.0)
+    rig.second(15)
+    assert d.link_up and sim.regs[A["heater_mv_limit"]] == 1000
+    rig.done()
+
+
 def test_c16_process_heater_run_write_failure_retried_then_aborts(tmp_path):
     r = R(tmp_path, dict(FAST))
     h = r.rig.heater
