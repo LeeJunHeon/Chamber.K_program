@@ -212,7 +212,7 @@ class IgDriver:
         self.last: Optional[IgReading] = None
         self.last_wall: Optional[float] = None          # 마지막 E 를 푼 벽시계 시각(컨트롤러 값 읽은 시각, W-22 E)
         self.last_result: Optional[tuple] = None    # (on/off, 성공, 문구, 시각) — 마지막 필라멘트 결과
-        self.emission_since: Optional[float] = None    # 방출이 처음 확인된 벽시계 시각(베이스 판정의 안정화 기준)
+        self.emission_since: Optional[float] = None    # 방출이 처음 확인된 monotonic 시각(베이스 판정의 안정화 기준 — View.t 와 같은 시계)
         self._e_block_until = -1.0
         self.char_gap_s = cfg["IG_CHAR_GAP_MS"] / 1000.0          # 글자 사이 최소 간격 [IG p.52-53]
         self.e_block_s = cfg["IG_FILAMENT_E_BLOCK_MS"] / 1000.0
@@ -291,7 +291,7 @@ class IgDriver:
             self._want_off_since, self._off_resends = None, 0
         if r.filament and r.emission:
             if self.emission_since is None:
-                self.emission_since = self.clock.wall()
+                self.emission_since = self.clock.monotonic()
         else:
             self.emission_since = None
         self._judge(r)

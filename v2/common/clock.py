@@ -10,9 +10,14 @@ VirtualClock.close(): 시험이 끝날 때(conftest) 남은 참가자 스레드�
 start_thread 의 감싸개가 조용히 끝낸다. 실패한 시험이 worker 를 멈추지 못하고 끝나면 그 worker 가 다음 시험 중에
 "진행 없음"(ClockDeadlock, 10 s)으로 경고를 남기던 문제(5-3 중간 실행) — 시험 정리의 문제이고 운전 코드의 잠금 문제가 아니다.
 
-TickScheduler: t_n = anchor + n·period (anchor = 시작 뒤 첫 정각 초). 매 tick 의 목표 monotonic 시각을
-그때의 (wall − monotonic) 차이로 다시 계산한다 — 상대 sleep 을 누적하지 않으므로 밀림이 쌓이지 않는다.
-처리가 밀려 목표를 한 period 이상 지나면 놓친 tick 을 건너뛰고 skipped 로 기록한다.
+TickScheduler: 간격은 monotonic 으로 잰다 — tick n 의 목표는 m0 + n·period(시작 뒤 첫 정각 초가 tick 0). 상대 sleep 을 누적하지
+않으므로 밀림이 쌓이지 않는다. 처리가 밀려 목표를 한 period 이상 지나면 놓친 tick 을 건너뛰고 skipped 로 기록한다.
+표시 시각(Tick.t_wall)은 정각 초이고 tick 마다 정확히 한 period 씩 늘어난다 — 벽시계가 바뀌어도(NTP 맞춤·손으로 바꿈) 1초 처리는
+멈추지 않는다(W-30 보완 F29. 예전에는 목표를 벽시계로 다시 계산해 20 s 뒤로 바뀌면 21 s 멈췄다):
+- 뒤로 : 표시 시각은 뒤로 가지도 겹치지도 않고 이어진다(같은 ts 행을 덮어쓰지 않게). 간격을 1 % 안에서 늘려 천천히 벽시계에 맞춘다.
+- 앞으로: 표시 시각만 그만큼 앞으로 뛴다(놓친 tick 이 아니다 — skipped 에 넣지 않는다).
+- 한 번에 1 s 넘게 바뀌면 그 tick 의 wall_step 에 바뀐 양(초)을 싣는다 — 받는 쪽이 사건을 한 번 남긴다.
+"몇 초 이어지면" 같은 판정은 t_wall 이 아니라 t_mono 를 쓴다.
 """
 from __future__ import annotations
 
@@ -281,42 +286,69 @@ class ClockQueue:
 
 @dataclass(frozen=True)
 class Tick:
-    seq: int            # anchor 뒤 n
-    t_wall: float       # 정각 시각(벽시계)
-    t_mono: float       # 같은 시각의 monotonic
+    seq: int            # anchor 뒤 n(monotonic 기준 period 수)
+    t_wall: float       # 표시 시각(정각 초, 뒤로 가지 않음)
+    t_mono: float       # 목표 monotonic 시각
     jitter_ms: float    # 실제 깨어난 시각 − 목표
     skipped: int        # 직전 tick 뒤 놓친 tick 수
+    wall_step: float = 0.0     # 직전 tick 뒤 벽시계가 바뀐 양(초, JUMP_S 이상일 때만 — 평소 0)
 
 
 class TickScheduler:
+    JUMP_S = 1.0        # 벽시계가 한 번에 이만큼 바뀌면 알린다. 표시 시각이 초 단위라 이보다 작은 바뀜은 겹침을 만들지 않는다
+    SLEW_S = 0.01       # 정각 맞추기 — 한 tick 에 이만큼까지만 당기거나 늦춘다(간격 1 % 안, NTP 의 느린 맞춤보다는 빠르게)
+    DEAD_S = 0.02       # 이보다 작은 차이는 그대로 둔다(윈도 시계 눈금 15.6 ms 의 흔들림을 따라가지 않게)
+
     def __init__(self, clock, period: float = 1.0) -> None:
         self.clock = clock
         self.period = float(period)
         self.anchor: Optional[float] = None    # 첫 next_tick 때 정한다(만든 시각이 아니라 — 그 사이 준비 시간이 있어도 첫 tick 이 늦지 않게)
         self._n = -1
-
-    def _offset(self) -> float:
-        return self.clock.wall() - self.clock.monotonic()
+        self._m0 = 0.0              # tick 0 의 monotonic 시각(정각 맞추기로 조금씩 움직인다)
+        self._shown = -1            # 표시 시각 = anchor + _shown·period
+        self._off = 0.0             # 표시 시각 − monotonic
+        self._wall_off = 0.0        # 직전 tick 에 잰 벽시계 − monotonic
 
     def next_tick(self) -> Tick:
+        p = self.period
         if self.anchor is None:
-            w = self.clock.wall()
-            self.anchor = math.floor(w / self.period + 1e-9) * self.period + self.period   # 다음 정각
+            mono, w = self.clock.monotonic(), self.clock.wall()
+            self.anchor = math.floor(w / p + 1e-9) * p + p         # 다음 정각
+            self._off = self._wall_off = w - mono
+            self._m0 = self.anchor - self._off
         n = self._n + 1
-        target_wall = self.anchor + n * self.period
-        self.clock.sleep_until(target_wall - self._offset())
-        now_wall = self.clock.wall()
-        skipped = 0
-        late = now_wall - target_wall
-        if late >= self.period:
-            n_now = int(math.floor((now_wall - self.anchor) / self.period + 1e-9))
-            skipped = n_now - n
-            n = n_now
-            target_wall = self.anchor + n * self.period
-            late = now_wall - target_wall
+        target = self._m0 + n * p
+        self.clock.sleep_until(target)
+        now = self.clock.monotonic()
+        skipped, late = 0, now - target
+        if late >= p:
+            skipped = int(math.floor(late / p + 1e-9))
+            n += skipped
+            target = self._m0 + n * p
+            late = now - target
+        self._shown += n - self._n
         self._n = n
-        return Tick(seq=n, t_wall=target_wall, t_mono=target_wall - self._offset(),
-                    jitter_ms=late * 1000.0, skipped=skipped)
+        step = self._follow_wall(now)
+        return Tick(seq=n, t_wall=self.anchor + self._shown * p, t_mono=target, jitter_ms=late * 1000.0,
+                    skipped=skipped, wall_step=step)
+
+    def _follow_wall(self, now: float) -> float:
+        """표시 시각을 벽시계에 맞춘다 — 앞으로 크게 바뀌면 표시를 뛰게 하고, 나머지는 다음 tick 부터 조금씩. 한 번에 바뀐 양이
+        JUMP_S 이상이면 그 양을 돌려준다(아니면 0)."""
+        p = self.period
+        cur = self.clock.wall() - now
+        step, self._wall_off = cur - self._wall_off, cur
+        d = cur - self._off                                        # 벽시계 − 표시 시각
+        if d >= self.JUMP_S:
+            k = int(round(d / p))
+            self._shown += k
+            self._off += k * p
+            d -= k * p
+        if abs(d) > self.DEAD_S:
+            s = max(-self.SLEW_S, min(self.SLEW_S, d))
+            self._off += s
+            self._m0 -= s
+        return step if abs(step) >= self.JUMP_S else 0.0
 
     def ticks(self, count: Optional[int] = None) -> Iterator[Tick]:
         i = 0

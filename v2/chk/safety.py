@@ -85,21 +85,32 @@ WHERE_DIFFERS: Dict[str, str] = {
 
 # ───────────── 값 보기 ─────────────
 class View:
-    """tick 행 또는 PLC 폴링 값. get(col) 은 그 블록 품질이 ok·late 일 때만 값, 아니면 None(모름)."""
+    """tick 행 또는 PLC 폴링 값. get(col) 은 그 블록 품질이 ok·late 일 때만 값, 아니면 None(모름).
+    t = 표본의 monotonic 시각("몇 초 이어지면" 판정 — 벽시계가 바뀌어도 그대로, W-30 보완 F29), wall = 사건에 적는 벽시계 시각."""
 
-    def __init__(self, values: Dict[str, Any], t: float, quality: Dict[str, str], ages: Dict[str, Optional[float]]):
+    def __init__(self, values: Dict[str, Any], t: float, quality: Dict[str, str], ages: Dict[str, Optional[float]],
+                 wall: Optional[float] = None):
         self.values, self.t, self.quality, self.ages = values, t, quality, ages
+        self.wall = t if wall is None else wall
 
     @classmethod
     def from_row(cls, row: Dict[str, Any]) -> "View":
-        t = datetime.fromisoformat(row["ts"]).timestamp()
+        wall = datetime.fromisoformat(row["ts"]).timestamp()
+        mono = getattr(row, "t_mono", None)                    # snapshot_bus.Row — 손으로 만든 dict 행이면 ts 로
         bs = {k.split(".")[0] for k in row if k.endswith(".q") and k.count(".") == 1}
-        return cls(row, t, {b: row[f"{b}.q"] for b in bs}, {b: row.get(f"{b}.age_s") for b in bs})
+        return cls(row, wall if mono is None else mono, {b: row[f"{b}.q"] for b in bs},
+                   {b: row.get(f"{b}.age_s") for b in bs}, wall)
 
     @classmethod
     def from_poll(cls, poll) -> "View":
         bs = ("plc", "heater", "rf")
-        return cls(poll.values, poll.t_wall, {b: "ok" for b in bs}, {b: 0.0 for b in bs})
+        t = poll.t_wall if poll.t_mono is None else poll.t_mono
+        return cls(poll.values, t, {b: "ok" for b in bs}, {b: 0.0 for b in bs}, poll.t_wall)
+
+    @classmethod
+    def empty(cls, clock) -> "View":
+        """값 없이 지금 시각만(PLC 를 아직 읽지 못함 등)."""
+        return cls({}, clock.monotonic(), {}, {}, clock.wall())
 
     def q(self, block: str) -> str:
         return self.quality.get(block, "off")
@@ -499,7 +510,7 @@ class ChkSafety:
                 "link_up": "plc_link_up"}.get(getattr(e, "kind", ""))
         if name and type(e).__name__ == "PlcEvent":
             last = self.plc.last
-            v = View.from_poll(last) if last is not None else View({}, self.clock.wall(), {}, {})
+            v = View.from_poll(last) if last is not None else View.empty(self.clock)
             if name == "plc_link_up":
                 self.link_up_event(v)
             else:
@@ -539,7 +550,7 @@ class ChkSafety:
             self.event("rfp_start_failed")
 
     def event(self, name: str, view: Optional[View] = None) -> List[str]:
-        v = view or View({}, self.clock.wall(), {}, {})
+        v = view or View.empty(self.clock)
         fired = self.engine.evaluate(name, v.t, v, self.process)
         for r in self.engine.rules:
             if r.where == name:
@@ -697,9 +708,10 @@ class ChkSafety:
     def plc_view(self) -> View:
         last = self.plc.last
         if last is None:
-            return View({}, self.clock.wall(), {}, {})
+            return View.empty(self.clock)
         v = View.from_poll(last)
-        v.ages = {b: max(0.0, self.clock.wall() - last.t_wall) for b in ("plc", "heater", "rf")}
+        age = self.clock.wall() - last.t_wall if last.t_mono is None else self.clock.monotonic() - last.t_mono
+        v.ages = {b: max(0.0, age) for b in ("plc", "heater", "rf")}
         return v
 
     def heater_recipe_failed(self, code: str) -> None:

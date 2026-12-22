@@ -25,6 +25,7 @@ import math
 import threading
 import time
 from collections import deque
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional
@@ -82,27 +83,42 @@ def ramp_raw(c_per_min: float) -> int:
 class HeaterPort:
     def __init__(self, plc) -> None:
         self.plc = plc
+        self._cb: Optional[Callable] = None
+
+    @contextmanager
+    def watching(self, cb: Optional[Callable]):
+        """이 안에서 내는 설정 쓰기의 결과를 모두 cb 로 — 목표 바꾸기 하나가 여러 레지스터를 쓴다. 엔진 잠금 안에서만 쓴다
+        (W-30 보완 F27)."""
+        old, self._cb = self._cb, cb
+        try:
+            yield
+        finally:
+            self._cb = old
+
+    def _kw(self, urgent: bool = False) -> dict:
+        kw: Dict[str, Any] = {"urgent": True} if urgent else {}
+        if self._cb is not None:
+            kw["on_done"] = self._cb
+        return kw
 
     def target(self, c: float) -> None:
-        self.plc.heater_set_sv(round(float(c), 1))
+        self.plc.heater_set_sv(round(float(c), 1), **self._kw())
 
     def ramp(self, counts: int) -> None:
-        self.plc.heater_set_reg("heater_ramp_rate", int(counts))
+        self.plc.heater_set_reg("heater_ramp_rate", int(counts), **self._kw())
 
     def run(self, on: bool, on_done=None) -> None:
         self.plc.heater_run(bool(on), on_done=on_done, by="heater")
 
     def mv_limit(self, v: int) -> None:
-        self.plc.heater_set_reg("heater_mv_limit", int(v))
+        self.plc.heater_set_reg("heater_mv_limit", int(v), **self._kw())
 
     def sv2(self, c: float, urgent: bool = False) -> None:
         """urgent = 2단 제어 해제 — 히터 끄기(safety)와 같은 줄로(RUN OFF 보다 늦게 나가지 않게)."""
-        kw = {"urgent": True} if urgent else {}
-        self.plc.heater_set_reg("heater_sv2", int(round(float(c) * 10)), **kw)
+        self.plc.heater_set_reg("heater_sv2", int(round(float(c) * 10)), **self._kw(urgent))
 
     def pv_sel(self, on: bool, urgent: bool = False) -> None:
-        kw = {"urgent": True} if urgent else {}
-        self.plc.heater_set_pv_sel(bool(on), **kw)
+        self.plc.heater_set_pv_sel(bool(on), **self._kw(urgent))
 
 
 # ───────────── RampProfiler(controller/heater_ramp.py) ─────────────
@@ -532,10 +548,11 @@ class HeaterHold:
             self.release(f"목표 변경 {h['sv']} → {sv}")
             return
         cur = st.get('mv_limit')
-        if cur is not None and int(cur) != int(h['value']) and (now - h['last_push']) >= self.reapply_sec:
+        want = min(int(h['value']), self.mv_limit)          # 고정한 뒤 운전 상한을 낮췄으면 그 상한까지만(W-30 보완 F30)
+        if cur is not None and int(cur) != want and (now - h['last_push']) >= self.reapply_sec:
             h['last_push'] = now
-            self.port.mv_limit(int(h['value']))
-            self._msg("info", f"DAC 상한 재적용 {h['value']} (읽힌 D00018={cur})")
+            self.port.mv_limit(want)
+            self._msg("info", f"DAC 상한 재적용 {want} (읽힌 D00018={cur})")
 
     def _capture_tc2(self, h: dict, st: dict, now: float, final) -> None:
         vals = [s[2] for s in h['samples'] if s[2] is not None]
@@ -1176,6 +1193,7 @@ class HeaterEngine:
         self.on_process_abort: Callable[[str], None] = lambda code: None   # 공정 중단 요청(RUN=1 쓰기 실패 — W-30 보완 C16)
         self._run_sent: Optional[float] = None   # RUN=1 을 낸 시각 — 그 뒤 첫 폴링 전까지 '켜는 중'(C14)
         self._run_retry: Optional[dict] = None   # 공정 RUN=1 쓰기 실패 — 통신이 되면 1회 다시(C16)
+        self._on_cb: Optional[Callable] = None   # HEATER_ON 의 RUN=1 결과를 들을 곳 — 가스 준비 뒤 켤 때까지 들고 있는다(F27)
         self.process_active = process_active
         self.port = HeaterPort(plc)
         self._lock = threading.RLock()
@@ -1405,8 +1423,9 @@ class HeaterEngine:
         self._flush()
 
     # ── 수동 ──
-    def manual_on(self, value: float, gas: Optional[dict] = None) -> Optional[str]:
-        """HEATER_ON. 가스를 고르면 가스 준비 뒤 켠다(v1 _on_heater_onoff_toggled). 거부면 사유 코드."""
+    def manual_on(self, value: float, gas: Optional[dict] = None, on_done: Optional[Callable] = None) -> Optional[str]:
+        """HEATER_ON. 가스를 고르면 가스 준비 뒤 켠다(v1 _on_heater_onoff_toggled). 거부면 사유 코드.
+        on_done = RUN=1 쓰기의 결과(가스 준비 뒤에 켤 때도 — F27). 목표·승온 속도 레지스터는 지령 기억(C15)이 다시 쓴다."""
         with self._lock:
             self.reject_detail = ""
             if self.recipe.is_running():
@@ -1421,19 +1440,20 @@ class HeaterEngine:
                 if why:
                     self.reject_detail = why
                     return "BAD_ARGS"
-                self.owner, self.pending = "manual", ("manual_on", float(value))
+                self.owner, self.pending, self._on_cb = "manual", ("manual_on", float(value)), on_done
                 return None
-            self.owner = "manual"
+            self.owner, self._on_cb = "manual", on_done
             self._manual_go(float(value))
             return None
 
     def _manual_go(self, v: float) -> None:
         """수동 ON — 감속 접근으로 올리고 히터를 켠다(캐스케이드면 TC2 제어로)."""
+        cb, self._on_cb = self._on_cb, None
         if self.tc2_pid:
             self.casc.start(v, float(self.cfg["HEATER_RAMP_RATE_C_PER_MIN"]), "수동")
         elif not self.ramp.start(v, float(self.cfg["HEATER_RAMP_RATE_C_PER_MIN"]), "수동"):
             self.port.target(v)
-        self.port.run(True)
+        self.port.run(True, cb)
         self._run_sent = self.clock.monotonic()
 
     def manual_off(self) -> None:
@@ -1449,8 +1469,9 @@ class HeaterEngine:
             if self.owner == "manual":
                 self.owner = None
 
-    def set_sv(self, v: float) -> None:
-        with self._lock:
+    def set_sv(self, v: float, on_done: Optional[Callable] = None) -> None:
+        """HEATER_SV. on_done = 바꾸며 내는 쓰기마다의 결과(F27)."""
+        with self._lock, self.port.watching(on_done):
             if self.pending is not None and self.pending[0] == "manual_on":
                 self.pending = ("manual_on", float(v))    # 가스 준비 뒤 켤 목표도 바꾼다(W-30 보완 C13)
             running = bool(self.st.get("run")) or self._run_sent is not None   # 켜기를 낸 직후(다음 폴링 전)도 운전 중(C14)

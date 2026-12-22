@@ -26,7 +26,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 from v2.common.modbus_rtu import ModbusClient, to_signed
 from v2.common.transport import Cancelled, ReadTimeout, TransportError
-from v2.common.worker import Request, Result, Worker
+from v2.common.worker import SETTING_SUBMIT_S, Request, Result, Worker
 from v2.chk import devices as D
 from v2.chk import snapshot_fields as SF
 
@@ -485,6 +485,13 @@ class PlcDriver:
             self._emit("heater_config_ok", "히터 한계값 쓰기·되읽기 일치")
         return mism
 
+    def apply_heater_limits(self, on_done: Optional[Callable[[Result], None]] = None) -> None:
+        """설정을 적용한 뒤 한계값을 장비에도 쓴다(W-30 보완 F30 — 예전에는 다음 연결 때까지 옛 값이 남았다)."""
+        self.worker.submit(Request("write", lambda s: self.push_heater_limits(self._client(s)),
+                                   deadline=self.clock.monotonic() + SETTING_SUBMIT_S,
+                                   exec_timeout_s=float(self.cfg["CONNECT_INIT_TIMEOUT_SEC"]), on_done=on_done,
+                                   name="plc:히터 한계값"))
+
     # ───────── tick ─────────
     def on_tick(self, tick) -> None:
         """TickLoop 의 tick 훅 — 하트비트, 링크 감시, 끊김 블랙박스."""
@@ -538,10 +545,10 @@ class PlcDriver:
         polls = list(self.blackbox)
         if not polls:
             return []
-        t0 = polls[0].t_wall
+        at = [p.t_wall if p.t_mono is None else p.t_mono for p in polls]      # 경과는 monotonic — 벽시계가 바뀌어도 그대로
         rows = []
-        for p in polls:
-            r = {"t_wall": round(p.t_wall, 3), "elapsed_ms": int(round((p.t_wall - t0) * 1000))}
+        for p, t in zip(polls, at):
+            r = {"t_wall": round(p.t_wall, 3), "elapsed_ms": int(round((t - at[0]) * 1000))}
             r.update(p.values)
             rows.append(r)
         self._emit("blackbox", f"{reason}: {len(rows)}행", data_rows=len(rows))
@@ -800,11 +807,14 @@ class PlcDriver:
         return None
 
     def _hreg_command(self, name: str) -> Optional[int]:
-        """지금 지령 — 설정값으로 되돌려 둔 것(cfg)은 지금 설정을 따른다(낮춘 설정을 예전 기억이 되돌리지 않게). 없으면 None."""
+        """지금 지령 — 설정값으로 되돌려 둔 것(cfg)은 지금 설정을 따른다(낮춘 설정을 예전 기억이 되돌리지 않게). DAC 고정·클램프도
+        지금 운전 상한을 넘지 않는다(F30). 없으면 None."""
         e = self._hreg.get(name)
         if e is None:
             return None
-        return self._limit_raw(name) if e["cfg"] else e["raw"]
+        if e["cfg"]:
+            return self._limit_raw(name)
+        return min(int(e["raw"]), self._limit_raw(name)) if name == "heater_mv_limit" else e["raw"]
 
     def _hreg_expect(self, name: str, raw, poll):
         """래더가 고정·클램프하는 값이면 그 값이 지령이다 — D00018 ≤ DAC 물리 상한, D00012 ≤ SV 한계(D 읽은 값),

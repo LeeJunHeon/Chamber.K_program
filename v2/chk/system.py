@@ -30,6 +30,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
+from v2.common.clock import TickScheduler
 from v2.common.commands import Source
 from v2.common.config_store import ApplyResult, ConfigStore
 from v2.common.mode import RunMode, policy
@@ -42,11 +43,11 @@ from v2.common.worker import Worker
 from v2.chk import params as P
 from v2.chk import snapshot_fields as SF
 from v2.chk.cmd_guard import GuardedTransport
-from v2.chk.core import ChkCore
+from v2.chk.core import WRITE_FAIL_WHY, ChkCore
 from v2.chk.drivers.dc import DcDriver
 from v2.chk.drivers.ig import IgDriver
 from v2.chk.drivers.mfc import MfcDriver
-from v2.chk.drivers.plc import PlcDriver, PlcFastPoller
+from v2.chk.drivers.plc import HEATER_LIMITS, PlcDriver, PlcFastPoller
 from v2.chk.drivers.rfpulse import RfPulseDriver
 from v2.chk.heater_cascade import LEARNED_FILE
 from v2.chk.heater_engine import HeaterEngine
@@ -67,6 +68,15 @@ EVENTS_KEEP = 20000                # 최근 내부 이벤트(링 버퍼) — 시
 CONTROL_CALLS = frozenset({"plc.on_tick", "ig.on_tick", "process.on_tick_start", "process.on_row", "heater.on_tick",
                            "safety.on_row", "row.view", "bus.begin", "bus.close", "safety.on_poll", "heater.on_poll"})
 REPORT_EVERY = 60                  # 같은 곳이 이어서 실패하면 이 횟수마다 한 번 더 알린다(처음·끄기 판정은 늘)
+# 적용하면 장비에도 써야 하는 설정(W-30 보완 F30) — 장비 → (화면에 쓰는 이름, 키). 연결할 때도 각 드라이버가 쓴다
+DEVICE_SETTINGS = {
+    "dc": ("DC 전압·전류 상한(OVP·OCP)", ("DC_SET_PROTECTION", "DC_MAX_VOLTAGE", "DC_MAX_CURRENT")),
+    "rfpulse": ("RF Pulse Reflected 자동 차단 시간", ("RFPULSE_REFP_AUTO_OFF_SEC",)),
+    "plc": ("PLC 히터 한계값", tuple(k for k, _, _ in HEATER_LIMITS)),
+}
+SETTING_RETRY_S = 10.0             # 장비에 쓰지 못한 설정을 다시 쓰는 간격
+NAS_FAIL_ROUNDS = 3                # NAS 복사가 이만큼 이어서 실패하면 알린다(한두 번은 다음 회차가 다시 한다)
+NAS_HANG_S = 600.0                 # 복사 한 건이 이 시간 넘게 끝나지 않아도 알린다(SMB 멈춤)
 PROGRAM_INTERNAL_ERROR = "PROGRAM_INTERNAL_ERROR"
 STOP_THREADS = ("tick",)           # 죽으면 (출력이 켜져 있을 때) 공정 출력 끄기 하는 스레드(이 이름 또는 safety- 로 시작)
 log = logging.getLogger("chk")
@@ -239,7 +249,8 @@ class ChkSystem:
         ], c["TICK_DEADLINE_MS"], SF.PROCESS_FIELDS)
         nas = nas_dir if (self.policy.nas_copy and nas_dir) else None
         self.recorder = Recorder(Path(data_dir), self.bus.columns, retention_days=c["SNAPSHOT_RETENTION_DAYS"],
-                                 nas_dir=Path(nas) if nas else None, nas_period_s=float(c["NAS_SYNC_PERIOD_SEC"]))
+                                 nas_dir=Path(nas) if nas else None, nas_period_s=float(c["NAS_SYNC_PERIOD_SEC"]),
+                                 nas_today_period_s=float(c["NAS_TODAY_COPY_SEC"]))
         self.fast = PlcFastPoller(clock, self.plc, c["PLC_FAST_POLL_MS"])
         self.heater = HeaterEngine(clock, c, self.plc, self.mfc, on_event=self._hev,
                                    process_active=lambda: self.process.active,
@@ -268,6 +279,7 @@ class ChkSystem:
         self.core = ChkCore(c, self.process, self.heater, self.safety, self.plc, self.ig, self.links,
                             on_result=self.hub.cmd_result, config=self.config, writes_allowed=wr, mfc=self.mfc,
                             recipe_copy=self.recipe_copy)
+        self.core.on_write_failed = lambda text, **d: self._sysev("command_write_failed", "COMMAND_WRITE_FAILED", text, "warn", **d)
         self.uplink = None                       # app 이 웹 연결을 붙이면(uplink.Uplink) — state.uplink 로 보인다
         self.targets = None                      # app 이 재고관리 읽기를 붙이면(targets.TargetReader) — state.targets(W-22 G)
         if hasattr(self.process, "targets"):
@@ -282,6 +294,9 @@ class ChkSystem:
         self._err_total: Dict[str, int] = {}
         self._err_acted: Dict[str, set] = {}          # 이번 연속 실패에서 한 조치(heater·output_off)
         self._rec = {"bad": False, "w": 0, "d": 0, "w0": 0, "d0": 0, "last_bad": 0.0, "written": 0}   # 기록 상태(W-29 L)
+        self._nas_bad = False                         # NAS 복사 실패를 알렸음(W-30 보완 F28)
+        self._dev_due: Dict[str, Dict[str, Any]] = {}  # 장비에 아직 쓰지 못한 설정(F30) — 장비 → {gen, at, busy, said}
+        self._dev_lock = threading.Lock()
         self.safety.engine.on_internal_error = lambda where, e: self._internal_error(where, e)
         # 삼키던 예외(W-29 N) — 듣는 쪽·사건 전달·명령 처리: traceback 로그 + error 사건(같은 곳은 처음·REPORT_EVERY 번마다)
         for obj in (self.dc, self.core, self.heater, self.safety.engine, self.process):
@@ -342,6 +357,8 @@ class ChkSystem:
         if self.config is not None:
             self._guarded("config.tick", lambda: self.config.tick())
         self._guarded("recorder.check", self._recorder_check)
+        self._guarded("recorder.nas", self._nas_check)
+        self._guarded("config.devices", self._write_device_settings)
         self._guarded("hub.on_row", lambda: self.hub.on_row(row))
 
     # ── 기록 상태(W-29 L) ──
@@ -368,6 +385,21 @@ class ChkSystem:
                         f"기록 다시 저장됨. 그동안 쓰기 실패 {w - h['w0']}건, 버림 {d - h['d0']}건", "info",
                         where="recorder", write_errors=w, dropped=d)
 
+    def _nas_check(self) -> None:
+        """NAS 사본(W-30 보완 F28) — 이어서 NAS_FAIL_ROUNDS 회차 실패하거나 한 건이 NAS_HANG_S 넘게 끝나지 않으면 경고 한 번,
+        다시 복사되면 알림 한 번. 노트북 기록은 그대로 남아 있다(NAS 는 사본)."""
+        rec = self.recorder
+        n, t0 = rec.nas_fail_rounds, rec.nas_busy_since
+        hung = 0.0 if t0 is None else rec.mono_fn() - t0
+        if not self._nas_bad and (n >= NAS_FAIL_ROUNDS or hung > NAS_HANG_S):
+            self._nas_bad = True
+            why = f"{n}회 이어서 실패({rec.nas_last_error[:200]})" if n >= NAS_FAIL_ROUNDS else f"복사 한 건이 {hung / 60:.0f}분째 끝나지 않음"
+            self._sysev("nas_copy_failed", "NAS_COPY_FAILED",
+                        f"기록 파일을 NAS 로 복사하지 못함. {why}. 노트북 기록은 그대로이고, 다시 복사되면 알림", "warn", where="nas", rounds=n)
+        elif self._nas_bad and n == 0 and hung <= NAS_HANG_S:
+            self._nas_bad = False
+            self._sysev("nas_copy_recovered", "NAS_COPY_RECOVERED", "기록 파일이 다시 NAS 로 복사됨", "info", where="nas")
+
     def recorder_state(self) -> dict:
         """state.recorder(W-29 L) — ok 거짓이면 기록이 저장되지 않는 중."""
         rec = self.recorder
@@ -385,7 +417,22 @@ class ChkSystem:
             self._guarded("extra.process", lambda: out.update(self.process.snapshot_fields()))
         return out
 
+    def _clock_changed(self, step: float) -> None:
+        """노트북 시계가 한 번에 1 s 넘게 바뀜(NTP 맞춤·손으로 바꿈) — 바뀔 때마다 경고 사건 한 번(W-30 보완 F29)."""
+        n = f"{abs(step):.1f}".rstrip("0").rstrip(".")
+        after = "기록 시각은 바뀐 시계를 따름"
+        if step < 0:
+            minutes = max(1, round(abs(step) / TickScheduler.SLEW_S / 60))
+            after = f"기록 시각은 겹치지 않게 이어서 적고, {minutes}분쯤에 걸쳐 시계에 맞춤"
+            if minutes > 60:
+                after = "기록 시각은 겹치지 않게 이어서 적음(시계보다 앞섬). 공정이 없을 때 프로그램을 다시 시작하면 바로 맞음"
+        self._sysev("clock_changed", "CLOCK_CHANGED",
+                    f"노트북 시계가 {n}초 {'앞으로' if step > 0 else '뒤로'} 바뀜. 공정과 1초 처리는 그대로. {after}", "warn",
+                    where="clock", step_s=round(step, 3))
+
     def _tick(self, t) -> None:
+        if getattr(t, "wall_step", 0.0):
+            self._guarded("clock.changed", self._clock_changed, t.wall_step)
         self._guarded("plc.on_tick", lambda: self.plc.on_tick(t))
         self._guarded("ig.on_tick", lambda: self.ig.on_tick(t))
         if hasattr(self.process, "on_tick_start"):
@@ -529,6 +576,56 @@ class ChkSystem:
         recheck = getattr(self.process, "recheck_loaded", None)
         if recheck is not None:
             recheck()
+        ks = set(keys)
+        if "UPLINK_SPOOL_MAX_MB" in ks and self.uplink is not None:
+            self.uplink.spool.set_max(int(self.cfg["UPLINK_SPOOL_MAX_MB"]) * 1024 * 1024)
+        skip = {k for k, on in (("dc", self.cfg["DC_SET_PROTECTION"]), ("plc", self.cfg["HEATER_ENABLED"])) if not on}   # 쓸 것이 없음
+        with self._dev_lock:
+            for dev, (_, dk) in DEVICE_SETTINGS.items():
+                if ks & set(dk) and self.enabled[dev] and self.policy.device_writes and dev not in skip:
+                    e = self._dev_due.setdefault(dev, {"gen": 0, "busy": False, "said": False})
+                    e.update(gen=e["gen"] + 1, at=float("-inf"), said=False)
+        self._write_device_settings()
+
+    def config_fallback(self, version: int, why: str) -> None:
+        """config_active.json 을 쓸 수 없어 이전 버전으로 시작함(app — W-30 보완 F30). 이전 버전도 못 쓰면 시작하지 않는다."""
+        self._sysev("config_fallback", "CONFIG_FALLBACK",
+                    f"마지막으로 적용한 설정을 읽지 못해 이전 설정(버전 {version})으로 시작함. 웹에서 설정을 확인하고 다시 적용하세요 "
+                    f"({why[:300]})", "warn", where="config", version=version)
+
+    def _write_device_settings(self) -> None:
+        """적용한 설정을 장비에도 쓴다(W-30 보완 F30) — 적용 직후 한 번, 실패하면 SETTING_RETRY_S 마다(공정·정지 순서 중에는 쉰다)
+        쓸 때까지. 처음 실패만 알린다. 끊긴 장비는 연결할 때 드라이버가 쓰므로 알리지 않는다."""
+        if not self._dev_due or self.busy():
+            return
+        now, due = self.clock.monotonic(), []
+        with self._dev_lock:
+            for dev, e in self._dev_due.items():
+                if not e["busy"] and now >= e["at"]:
+                    e["busy"] = True
+                    due.append((dev, e["gen"]))
+        write = {"dc": self.dc.apply_protection, "rfpulse": self.rfp.apply_auto_off, "plc": self.plc.apply_heater_limits}
+        for dev, gen in due:
+            write[dev](lambda res, dev=dev, gen=gen: self._device_setting_done(dev, gen, res))
+
+    def _device_setting_done(self, dev: str, gen: int, res) -> None:
+        ok, say = res.status == "ok" and res.value is not False, False
+        with self._dev_lock:
+            e = self._dev_due[dev]
+            e["busy"] = False
+            if e["gen"] != gen:                          # 쓰는 사이 또 적용함 — 새 값으로 다시
+                e["at"] = float("-inf")
+            elif ok:
+                del self._dev_due[dev]
+            else:
+                e["at"] = self.clock.monotonic() + SETTING_RETRY_S
+                say, e["said"] = not e["said"] and res.status != "link_down", True
+        if say:
+            what = DEVICE_SETTINGS[dev][0]
+            why = "RF 출력 중이라 쓰지 않음" if res.status == "ok" else WRITE_FAIL_WHY[res.status]
+            self._sysev("command_write_failed", "COMMAND_WRITE_FAILED",
+                        f"적용한 설정이 장비에 전달되지 않음: {what} ({why}) · 쓸 수 있게 되면 자동으로 다시 씀", "warn",
+                        command="CONFIG_APPLY", what=what, status=res.status, error=(res.error or res.reason or "")[:200])
 
     # ── 내부 이벤트 → 링 버퍼·기록·장비 메시지 ──
     def _dispatch_error(self, where: str, e: Exception) -> None:

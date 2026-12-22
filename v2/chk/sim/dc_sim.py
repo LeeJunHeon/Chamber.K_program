@@ -20,6 +20,9 @@ QUERY_LATENCY_S = 0.04
 BAUD = 9600
 
 
+OVP_DEFAULT, OCP_DEFAULT = 660.0, 2.2      # *RST 가 되돌리는 값 — 정격 600 V·2 A 의 110 %(10/20 bench 에서 읽은 값)
+
+
 class DcSim(SimDevice):
     def __init__(self, chamber: Optional[Chamber] = None, idn: str = "ODA Technologies,EX-Series,2.1-1.0-1.6",
                  last_sta: str = "DIS", errors: Optional[List[str]] = None, delimiter: bytes = b"\n") -> None:
@@ -29,7 +32,7 @@ class DcSim(SimDevice):
         self.delimiter = delimiter                      # 앞면 I/O 메뉴의 Delimiter(LF 출고값·CR·CRLF) — 이것으로 끝나지 않은 명령은 버린다
         self.out = False
         self.v_set, self.i_set = 0.0, 0.0
-        self.ovp, self.ocp = 660.0, 2.2                 # 10/20 bench OVP 660 V·OCP 2.2 A
+        self.ovp, self.ocp = OVP_DEFAULT, OCP_DEFAULT    # 10/20 bench OVP 660 V·OCP 2.2 A
         self.last_sta = last_sta
         self.writes_last_sta = 0
         self.errors: List[str] = list(errors or [])     # 오류 기록(최근 것부터 나온다 [DC p.54])
@@ -113,7 +116,8 @@ class DcSim(SimDevice):
 
     def _set(self, u: str) -> bool:
         try:
-            if u == "*RST":
+            if u == "*RST":                              # 출력 OFF·0 V·OVP/OCP 기본·트립 해제 [DC p.96/98]
+                self.ovp, self.ocp = OVP_DEFAULT, OCP_DEFAULT
                 self.out, self.v_set, self.i_set = False, 0.0, self.ocp
                 self.chamber.dc_ignited = False
                 return True

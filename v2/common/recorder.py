@@ -6,9 +6,13 @@
   날이 바뀌면 지난 날을 CSV(snap_YYYYMMDD.csv, utf-8-sig)로 내보내고 보관 기간이 지난 로컬 파일을 지운다 — 따로 스레드에서
   (recorder-csv). 쓰기 스레드가 내보내기를 기다리면 하루치(8만 행)를 내보내는 동안 새 행이 큐에 쌓인다(5-7 오래 켜 두기에서 찾음 —
   가상 시계 10 시간 시험에서 자정 뒤 쓰기가 멈추고 큐가 시간당 수천 행씩 늘었다).
+  새 날 DB 는 연 뒤에 바꾼다(W-30 보완 F28). 못 열면 지난 날 DB 에 이어 쓰면서(기록을 잃지 않게) 다음 쓰기에서 다시 연다 — 실패는
+  write_errors 로 센다. 지금 DB 보다 앞선 날짜(시계가 뒤로 바뀐 뒤의 사건 등)는 지금 DB 에 적는다.
 - NAS 사본 스레드: nas_period_s 마다 지난 날 파일(.sqlite·.csv)을 복사하고, nas_today_period_s 마다 오늘 DB 를 SQLite backup 으로
-  만든 일관된 사본(staging)을 복사한다. 실패하면 다음 회차에 다시. 복사가 멈춰도 쓰기·tick 과 무관.
-  NAS 쪽은 지우지 않는다(사본 전체 보관).
+  만든 일관된 사본(staging)을 복사한다. 실패하면 다음 회차에 다시(오늘 사본은 NAS_RETRY_ROUNDS 번까지 — 그 뒤는 제 주기로,
+  backup 을 매 회차 다시 뜨지 않게). 복사가 멈춰도 쓰기·tick 과 무관. 이어서 실패한 회차 수(nas_fail_rounds)와 지금 복사 중인
+  파일의 시작 시각(nas_busy_since)을 두어 ChkSystem 이 경고 사건을 낸다.
+  NAS 쪽은 지우지 않는다(사본 전체 보관). 로컬은 보관 기간이 지나면 staging 사본도 지운다.
 """
 from __future__ import annotations
 
@@ -30,6 +34,8 @@ PREFIX = "snap_"
 COMMIT_EVERY_S = 1.0     # SQLite commit 간격 — 정전 때 잃는 양(≤1 s)과 디스크 쓰기 횟수의 균형. 운영자가 바꿀 일 없음
 MAX_QUEUE = 20000        # 기록 큐 — 1초 1행 기준 5시간 이상 디스크가 멈춰도 버리지 않는 양(메모리 수십 MB 이하)
 ERRORS_KEEP = 200        # 오류 목록은 최근 이만큼만(무한히 늘지 않게)
+STAGING = "staging"      # 오늘 DB 의 backup 사본을 두는 폴더(NAS 로 복사하기 전)
+NAS_RETRY_ROUNDS = 3     # 오늘 사본이 실패하면 이만큼은 다음 회차에 바로 다시(그 뒤는 nas_today_period_s 마다)
 
 
 def _day_of(ts_iso: str) -> str:
@@ -46,7 +52,8 @@ class Recorder:
                  nas_dir: Optional[Path] = None, nas_period_s: float = 60.0, nas_today_period_s: float = 600.0,
                  copy_fn: Callable[[str, str], Any] = shutil.copy2,
                  today_fn: Callable[[], _dt.date] = _dt.date.today,
-                 wall_fn: Callable[[], float] = time.time) -> None:
+                 wall_fn: Callable[[], float] = time.time,
+                 mono_fn: Callable[[], float] = time.monotonic) -> None:
         self.dir = Path(directory)
         self.dir.mkdir(parents=True, exist_ok=True)
         self.columns = list(columns)
@@ -61,17 +68,22 @@ class Recorder:
         self.copy_fn = copy_fn
         self.today_fn = today_fn
         self.wall_fn = wall_fn
+        self.mono_fn = mono_fn
         self.blackbox_files: "collections.deque[Path]" = collections.deque(maxlen=100)
         self._q: "queue.Queue" = queue.Queue(maxsize=max_queue)
         self.dropped = 0
         self.written = 0
         self.nas_copied = 0
         self.nas_failures = 0
+        self.nas_fail_rounds = 0       # 복사를 해 본 회차가 이어서 실패한 수(할 일이 없던 회차는 세지도 지우지도 않는다)
+        self.nas_last_error = ""
+        self.nas_busy_since: Optional[float] = None    # 지금 복사 중인 파일의 시작(mono_fn) — 멈춘 복사를 알아보게
         self.write_errors = 0          # 쓰기 스레드의 실패 수(W-29 L — ChkSystem 이 경고·복구 사건과 state.recorder 로)
         self.last_error = ""
         self.errors: "collections.deque[str]" = collections.deque(maxlen=ERRORS_KEEP)
         self._db: Optional[sqlite3.Connection] = None
         self._day: Optional[str] = None
+        self._open_after = float("-inf")   # 새 날 DB 를 다시 열어 볼 시각(mono_fn) — 오래 걸려 실패했으면 그만큼 뒤
         self._stop = threading.Event()
         self._writer: Optional[threading.Thread] = None
         self._nas: Optional[threading.Thread] = None
@@ -133,15 +145,9 @@ class Recorder:
     def csv_path(self, day: str) -> Path:
         return self.dir / f"{PREFIX}{day}.csv"
 
-    def _open_day(self, day: str) -> None:
-        if self._day == day:
-            return
-        old = self._day
-        with self._db_lock:
-            if self._db is not None:
-                self._db.commit()
-                self._db.close()
-            db = sqlite3.connect(self.db_path(day), check_same_thread=False)
+    def _connect_day(self, day: str) -> sqlite3.Connection:
+        db = sqlite3.connect(self.db_path(day), check_same_thread=False)
+        try:
             db.execute("PRAGMA journal_mode=WAL")
             db.execute("PRAGMA synchronous=NORMAL")
             cols = ", ".join(_q(c) + (" TEXT PRIMARY KEY" if c == "ts" else "") for c in self.columns)
@@ -153,12 +159,46 @@ class Recorder:
             db.execute("CREATE TABLE IF NOT EXISTS events (ts TEXT, level TEXT, code TEXT, source TEXT, "
                        "message TEXT, context TEXT)")
             db.commit()
-            self._db, self._day = db, day
+        except Exception:
+            db.close()
+            raise
+        return db
+
+    def _open_day(self, day: str) -> None:
+        """그날 DB 로 바꾼다 — 새 DB 를 연 뒤에(F28). 처음 여는 것이 실패하면 올리고(그 항목은 쓰기 실패), 바꾸다 실패하면 지금 DB 에
+        이어 쓴다. 다시 열기는 다음 쓰기에서 — 잠긴 파일처럼 오래 걸려 실패했으면 그만큼은 쉰다(큐가 밀리지 않게)."""
+        old = self._day
+        if self._db is not None and (day <= old or self.mono_fn() < self._open_after):
+            return
+        t0 = self.mono_fn()
+        try:
+            db = self._connect_day(day)
+        except Exception as e:
+            t1 = self.mono_fn()
+            self._open_after = t1 + (t1 - t0)
+            if self._db is None:
+                raise
+            self._write_failed(f"{day} 기록 파일을 열지 못해 {old} 파일에 이어 씀: {e!r}")
+            return
+        with self._db_lock:
+            prev, self._db, self._day = self._db, db, day
+        if prev is not None:
+            try:
+                prev.commit()
+            except Exception as e:
+                self._write_failed(f"{old} 기록 파일의 마지막 저장 실패: {e!r}")
+            finally:
+                prev.close()
         if old is not None:                # 지난 날 CSV·정리는 따로 스레드(쓰기는 새 날 DB 로 계속)
             self._exports = [t for t in self._exports if t.is_alive()]
             t = threading.Thread(target=self._export_old, args=(old,), name="recorder-csv", daemon=True)
             t.start()
             self._exports.append(t)
+
+    def _write_failed(self, why: str) -> None:
+        self.write_errors += 1
+        self.last_error = why
+        self.errors.append(why)
 
     def _export_old(self, day: str) -> None:
         try:
@@ -191,9 +231,7 @@ class Recorder:
                     self._db.commit()
                     last_commit = time.monotonic()
             except Exception as e:
-                self.write_errors += 1
-                self.last_error = repr(e)
-                self.errors.append(repr(e))
+                self._write_failed(repr(e))
             finally:
                 if kind is not None:
                     self._q.task_done()
@@ -238,9 +276,10 @@ class Recorder:
             src.close()
 
     def prune(self) -> List[Path]:
+        """보관 기간이 지난 일별 파일을 지운다 — NAS 로 보내려고 만든 staging 사본도(F28)."""
         cutoff = self.today_fn() - _dt.timedelta(days=self.retention_days)
         removed = []
-        for p in self.dir.glob(f"{PREFIX}*"):
+        for p in [*self.dir.glob(f"{PREFIX}*"), *(self.dir / STAGING).glob(f"{PREFIX}*")]:
             d = p.name[len(PREFIX):len(PREFIX) + 8]
             try:
                 day = _dt.datetime.strptime(d, "%Y%m%d").date()
@@ -255,10 +294,12 @@ class Recorder:
         return removed
 
     # ───────── NAS 사본 ─────────
-    def nas_round(self, copy_today: bool = True) -> None:
-        """한 회차: 지난 날 파일 복사(크기가 다르면). copy_today 면 오늘 DB 의 backup 사본도 복사."""
+    def nas_round(self, copy_today: bool = True) -> Optional[bool]:
+        """한 회차: 지난 날 파일 복사(크기가 다르면). copy_today 면 오늘 DB 의 backup 사본도 복사.
+        복사를 해 보고 모두 되면 True, 하나라도 실패하면 False, 복사할 것이 없었으면 None."""
         assert self.nas_dir is not None
         today = self._day
+        tried, failed = 0, []
         for p in sorted(self.dir.glob(f"{PREFIX}*")):
             if p.suffix not in (".sqlite", ".csv") or p.name.endswith(".tmp"):
                 continue
@@ -269,15 +310,16 @@ class Recorder:
             try:
                 if dst.exists() and dst.stat().st_size == p.stat().st_size:
                     continue
+                tried += 1
                 self._copy(p, dst)
             except Exception as e:
-                self.nas_failures += 1
-                self.errors.append(f"NAS {p.name}: {e!r}")
+                failed.append(f"{p.name}: {e!r}")
         if today is not None and copy_today:
-            staging = self.dir / "staging"
-            staging.mkdir(exist_ok=True)
-            snap = staging / f"{PREFIX}{today}.sqlite"
+            tried += 1
             try:
+                staging = self.dir / STAGING
+                staging.mkdir(exist_ok=True)
+                snap = staging / f"{PREFIX}{today}.sqlite"
                 src = sqlite3.connect(self.db_path(today))
                 dst_db = sqlite3.connect(snap)
                 try:
@@ -287,27 +329,40 @@ class Recorder:
                     src.close()
                 self._copy(snap, self.nas_dir / snap.name)
             except Exception as e:
-                self.nas_failures += 1
-                self.errors.append(f"NAS 오늘 사본: {e!r}")
+                failed.append(f"오늘 사본: {e!r}")
+        return self._nas_result(None if not tried and not failed else not failed, failed)
+
+    def _nas_result(self, ok: Optional[bool], failed: Sequence[str] = ()) -> Optional[bool]:
+        """한 회차의 결과를 센다 — ok None 은 복사할 것이 없던 회차(그대로 둔다)."""
+        self.nas_failures += len(failed)
+        self.errors.extend(f"NAS {x}" for x in failed)
+        if ok:
+            self.nas_fail_rounds, self.nas_last_error = 0, ""
+        elif ok is False:
+            self.nas_fail_rounds, self.nas_last_error = self.nas_fail_rounds + 1, failed[0]
+        return ok
 
     def _copy(self, src: Path, dst: Path) -> None:
         tmp = dst.with_name(dst.name + ".part")
-        self.copy_fn(str(src), str(tmp))
-        os.replace(tmp, dst)
+        self.nas_busy_since = self.mono_fn()
+        try:
+            self.copy_fn(str(src), str(tmp))
+            os.replace(tmp, dst)
+        finally:
+            self.nas_busy_since = None
         self.nas_copied += 1
 
     def _nas_loop(self) -> None:
         while not self._stop.wait(self.nas_period_s):
             try:
                 self.nas_dir.mkdir(parents=True, exist_ok=True)
-                now = time.monotonic()
+                now = self.mono_fn()
                 today = self._last_today_copy is None or now - self._last_today_copy >= self.nas_today_period_s
-                self.nas_round(copy_today=today)
-                if today:
+                ok = self.nas_round(copy_today=today)
+                if today and (ok or self.nas_fail_rounds >= NAS_RETRY_ROUNDS):
                     self._last_today_copy = now
             except Exception as e:
-                self.nas_failures += 1
-                self.errors.append(f"NAS 회차: {e!r}")
+                self._nas_result(False, [f"회차: {e!r}"])
 
 
 def _cell(v: Any) -> Any:

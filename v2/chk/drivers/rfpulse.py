@@ -28,7 +28,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 from v2.common import aebus
 from v2.common.transport import Cancelled, ReadTimeout
-from v2.common.worker import Request, Result, Worker
+from v2.common.worker import SETTING_SUBMIT_S, Request, Result, Worker
 from v2.chk.drivers.readplan import ReadPlan
 
 RF_OFF, RF_ON, SET_MODE, SET_SETPOINT, SET_CONTROL, SET_PULSING, SET_AUTO_OFF, SET_FREQ, SET_DUTY = 1, 2, 3, 8, 14, 27, 33, 93, 96
@@ -162,13 +162,23 @@ class RfPulseDriver:
             except Exception as e:
                 self._emit("auto_off_read", f"명령 33 현재 값 못 읽음: {type(e).__name__}")
             return
+        if not self._write_auto_off(session):
+            self._emit("auto_off", "RF 출력 중이라 Host 로 바꾸지 않음(명령 33 은 다음 연결 때)", "STATE_NOT_ALLOWED")
+
+    def apply_auto_off(self, on_done: Optional[Callable[[Result], None]] = None) -> None:
+        """설정을 적용한 뒤 장비에도 쓴다(W-30 보완 F30 — 예전에는 다음 연결 때까지 옛 값이 남았다). 결과 value 가 False 면
+        RF 출력 중이라 쓰지 않았다(부르는 쪽이 나중에 다시)."""
+        self.worker.submit(Request("write", self._write_auto_off, deadline=self.clock.monotonic() + SETTING_SUBMIT_S,
+                                   exec_timeout_s=float(self.cfg["CONNECT_INIT_TIMEOUT_SEC"]), on_done=on_done, name="rfp:명령 33"))
+
+    def _write_auto_off(self, session) -> bool:
+        """명령 33(반사 전력 자동 차단 시간) 쓰기 + 되읽기 — 연결 때와 설정 적용 때. 쓰지 않았으면 False."""
         sec = int(self.cfg["RFPULSE_REFP_AUTO_OFF_SEC"])
         if self._x(session, Q_CONTROL)[0] != 2:
             # 명령 33 은 Host 모드에서만 받는다(CSR 1). 출력이 켜져 있을 때 제어 모드를 바꾸면 장비가 RF 를 끄므로
             # (매뉴얼 명령 14) 앞면에서 쓰는 중일 수 있는 RF 를 끄지 않도록, 출력이 꺼져 있을 때만 Host 로 바꾼다.
             if parse_status(self._x(session, Q_STATUS))["out_on"]:
-                self._emit("auto_off", "RF 출력 중이라 Host 로 바꾸지 않음(명령 33 은 다음 연결 때)", "STATE_NOT_ALLOWED")
-                return
+                return False
             self._exec(session, SET_CONTROL, b"\x02")
         csr = self._exec(session, SET_AUTO_OFF, bytes([sec]))
         back = self._x(session, Q_AUTO_OFF)
@@ -176,6 +186,7 @@ class RfPulseDriver:
             self._emit("auto_off", f"명령 33 반사 전력 자동 차단 {sec} s 확인")
         else:
             self._emit("auto_off", f"명령 33 쓰기 CSR {csr}, 되읽기 {back.hex()} ≠ {sec}", "VERIFY_MISMATCH")
+        return True
 
     # ───────── 읽기 ─────────
     def source_read(self, session, seq: int) -> Dict[str, Any]:

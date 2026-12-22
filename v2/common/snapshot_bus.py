@@ -12,7 +12,7 @@
 - fail       : 이번 tick 요청이 실패(무응답·형식 오류·링크 끊김)
 - late       : 이번 행에 쓰는 값이 앞 tick 요청의 '마감 뒤 도착'한 값(그 값이 처음 쓰이는 행)
 - stale      : 새 값 없음 — 마지막 값과 나이
-나이(age_s) = 행 시각 − 그 값을 만든 요청의 tick 시각. ok 는 0.
+나이(age_s) = 행 시각 − 그 값을 만든 요청의 tick 시각(둘 다 monotonic — 벽시계가 바뀌어도 나이가 뛰지 않는다, W-30 보완 F29). ok 는 0.
 번갈아 읽는 필드: 소스가 이번 tick 에 돌려주지 않은 own_quality 필드는 stale(자기 나이), 장비 품질은 요청 기준.
 """
 from __future__ import annotations
@@ -45,10 +45,16 @@ class _SrcState:
     inflight_deadline: Optional[float] = None
     sent_this_tick: bool = False
     result: Optional[Result] = None               # 이번 tick 요청 결과(마감 안 도착)
-    fields: Dict[str, tuple] = field(default_factory=dict)   # 열 → (값, 요청 tick 시각, 늦게 도착 & 아직 안 쓰임)
+    fields: Dict[str, tuple] = field(default_factory=dict)   # 열 → (값, 요청 tick 의 monotonic 시각, 늦게 도착 & 아직 안 쓰임)
     newest_t: Optional[float] = None
     newest_late_unused: bool = False
     late_fail: bool = False          # 행이 닫힌 뒤 실패로 끝난 요청 — 다음 행에 fail
+
+
+class Row(dict):
+    """닫힌 1초 행 — 그대로 dict 이고, 판정에 쓰는 tick 의 monotonic 시각만 속성으로 갖는다(열이 아니라서 기록·웹에 나가지 않는다).
+    ts 는 표시 시각이라 벽시계가 바뀌면 뛸 수 있다 — "몇 초 이어지면" 판정은 t_mono 로(W-30 보완 F29)."""
+    t_mono: Optional[float] = None
 
 
 def iso_local(t_wall: float) -> str:
@@ -112,9 +118,9 @@ class SnapshotBus:
                            and res.finished <= tick.t_mono + self.tick_deadline_ms / 1000.0)
                 if res.status == Status.OK and isinstance(res.value, dict):
                     for k, v in res.value.items():
-                        st.fields[k] = (v, tick.t_wall, not on_time)
-                    if st.newest_t is None or tick.t_wall >= st.newest_t:
-                        st.newest_t = tick.t_wall
+                        st.fields[k] = (v, tick.t_mono, not on_time)
+                    if st.newest_t is None or tick.t_mono >= st.newest_t:
+                        st.newest_t = tick.t_mono
                         st.newest_late_unused = not on_time
                 if on_time:
                     st.result = res
@@ -141,7 +147,8 @@ class SnapshotBus:
 
     # ───────── 행 만들기 ─────────
     def _build(self, tick: Tick, extra: Dict[str, Any]) -> Dict[str, Any]:
-        row: Dict[str, Any] = {c: None for c in self.columns}
+        row: Dict[str, Any] = Row((c, None) for c in self.columns)
+        row.t_mono = tick.t_mono
         row.update({"ts": iso_local(tick.t_wall), "seq": tick.seq, "jitter_ms": int(round(tick.jitter_ms)),
                     "skipped": tick.skipped})
         for k, v in extra.items():
@@ -152,7 +159,7 @@ class SnapshotBus:
         dev_q: Dict[str, tuple] = {}
         for s in self.sources:
             st = self._st[s.name]
-            age = None if st.newest_t is None else round(tick.t_wall - st.newest_t, 3)
+            age = None if st.newest_t is None else round(tick.t_mono - st.newest_t, 3)
             if not s.enabled or s.worker is None:
                 q = Quality.OFF
             elif st.result is not None and st.result.status == Status.OK:
@@ -182,7 +189,7 @@ class SnapshotBus:
                 val = st.fields.get(col)
                 row[col] = None if val is None else val[0]
                 if f.own_quality:
-                    fage = None if val is None else round(tick.t_wall - val[1], 3)
+                    fage = None if val is None else round(tick.t_mono - val[1], 3)
                     if col in fresh_keys:
                         fq = Quality.OK
                     elif q in (Quality.FAIL, Quality.SUPPRESSED):

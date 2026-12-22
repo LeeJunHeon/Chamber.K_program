@@ -1083,3 +1083,466 @@ def test_e26_paused_time_is_not_counted_as_closed(tmp_path):
     end = r.ev("run_end")[0].data
     assert end["status"] == "done" and [x.reason for x in r.results if x is not None] == [None, None, None]
     assert 4 <= end["summary"]["shutterClosedSec"] <= 8, end["summary"]
+
+
+# ═════════════════════════ F. 명령 결과 · 기록 · 시계 · 설정 (27~30) ═════════════════════════
+
+# ───────────────────────── F29. 벽시계가 바뀌어도 1초 처리는 그대로 ─────────────────────────
+def _shift_wall(c, sec):
+    """PC 시계가 sec 만큼 바뀜(NTP 맞춤·손으로 바꿈) — monotonic 은 그대로."""
+    with c.cond:
+        c._wall0 += sec
+
+
+@pytest.mark.parametrize("jump", [-3.0, -20.0, 20.0, -20.4, 3600.0, -3600.0])
+def test_f29_tick_interval_and_display_time(jump):
+    """간격은 monotonic 으로 1 s 그대로, 표시 시각은 겹치지도 뒤로 가지도 않고, 바뀐 것은 한 번만 알린다."""
+    from v2.common.clock import TickScheduler, VirtualClock
+    c = VirtualClock(start_wall=1_760_000_000.37)
+    c.register()
+    s = TickScheduler(c)
+    ts = [s.next_tick() for _ in range(5)]
+    _shift_wall(c, jump)
+    ts += [s.next_tick() for _ in range(40)]
+    gaps = [b.t_mono - a.t_mono for a, b in zip(ts, ts[1:])]
+    assert max(gaps) <= 1.05 and min(gaps) >= 0.95, f"1초 처리 간격 {min(gaps):.2f}~{max(gaps):.2f} s"
+    shown = [round(t.t_wall) for t in ts]
+    assert all(b > a for a, b in zip(shown, shown[1:])), "표시 시각이 겹치거나 뒤로 감"
+    assert all(t.skipped == 0 for t in ts), "놓친 tick 으로 잘못 셈"
+    steps = [t.wall_step for t in ts if t.wall_step]
+    assert len(steps) == 1 and abs(steps[0] - jump) < 0.01, steps
+    if jump > 0:
+        assert abs(shown[-1] - c.wall()) <= 1.0, "앞으로 바뀐 만큼 표시 시각도 앞으로"
+
+
+def test_f29_small_and_backward_change_converges_to_wall():
+    """0.4 s 처럼 작은 바뀜은 알리지 않고 천천히 정각에 맞춘다. 뒤로 3 s 도 천천히 따라가 결국 벽시계와 같아진다."""
+    from v2.common.clock import TickScheduler, VirtualClock
+    for jump, n, notes in ((0.4, 120, 0), (-0.4, 120, 0), (-3.0, 500, 1)):
+        c = VirtualClock(start_wall=1_760_000_000.0)
+        c.register()
+        s = TickScheduler(c)
+        s.next_tick()
+        _shift_wall(c, jump)
+        ts = [s.next_tick() for _ in range(n)]
+        assert len([t for t in ts if t.wall_step]) == notes
+        assert abs(ts[-1].t_wall - c.wall()) < 0.05, f"{jump}: 표시와 벽시계 차 {ts[-1].t_wall - c.wall():.3f} s"
+
+
+@pytest.mark.parametrize("jump", [-3.0, -20.0, 20.0])
+def test_f29_wall_change_during_process_keeps_running(tmp_path, jump):
+    import sqlite3
+    r = R(tmp_path, dict(FAST))
+    r.on(3, r.cmd("PROCESS_START", {"row": dict(SHORT, process_time=0.5)}))
+    mono, hit = [], []
+    r.rig.loop.sinks.append(lambda row: mono.append(r.c.monotonic()))
+    n = {"main": 0}
+
+    def in_main():
+        n["main"] = n["main"] + 1 if _main(r) else 0
+        return n["main"] >= 5
+    r.when(in_main, lambda: (hit.append(r.c.monotonic()), _shift_wall(r.c, jump)))
+    r.run(170)
+    assert hit, "MAIN 에 닿지 못함"
+    gaps = [b - a for a, b in zip(mono, mono[1:])]
+    assert max(gaps) < 2.5, f"1초 처리가 {max(gaps):.1f} s 멈춤"
+    ends = r.ev("run_end")
+    assert [e.data["status"] for e in ends] == ["done"], [(e.data["status"], e.data.get("reason")) for e in ends]
+    assert not [e for e in r.rig.safety.engine.events if e.kind in ("fired", "abort") and e.rule not in ("S44",)]
+    ev = _hub(r, "CLOCK_CHANGED")
+    assert len(ev) == 1 and ev[0]["level"] == "warn"
+    rows = 0
+    for p in r.rig.recorder.dir.glob("snap_*.sqlite"):
+        db = sqlite3.connect(p)
+        rows += db.execute("SELECT COUNT(*) FROM snapshot").fetchone()[0]
+        db.close()
+    assert rows == len(mono), f"행 {len(mono)}개 가운데 {rows}개만 남음(같은 ts 덮어씀)"
+
+
+@pytest.mark.parametrize("jump", [-20.0, 20.0])
+def test_f29_hold_times_of_safety_rules_use_monotonic(tmp_path, jump):
+    """'몇 초 이어지면' 판정 — 앞으로 바뀌면 바로 걸리고, 뒤로 바뀌면 그만큼 멈춰 있었다."""
+    r = R(tmp_path, dict(FAST, FLOW_ERROR_SEC=8.0, MFC_PRESSURE_WARN_SEC=600.0))
+    r.on(3, r.cmd("PROCESS_START", {"row": dict(SHORT, process_time=2.0)}))
+    t = {}
+    n = {"main": 0}
+
+    def in_main():
+        n["main"] = n["main"] + 1 if _main(r) else 0
+        return n["main"] >= 5
+
+    def fault():
+        mfc, orig = r.rig.sims["mfc"], r.rig.sims["mfc"]._advance
+
+        def adv(now):
+            orig(now)
+            mfc.flow_pct[0] = mfc.set_pct[0] * 0.5
+        mfc._advance = adv
+        t["bad"] = r.c.monotonic()
+    r.when(in_main, fault)
+    r.when(lambda: "bad" in t and r.c.monotonic() - t["bad"] >= 3.0, lambda: _shift_wall(r.c, jump))
+
+    def fired(row):
+        if "fired" not in t and r.rig.safety.engine.fired("S38A"):
+            t["fired"] = r.c.monotonic()
+    r.rig.loop.sinks.append(fired)
+    r.run(150)
+    assert "bad" in t and "fired" in t, t
+    took = t["fired"] - t["bad"]
+    assert 8.0 <= took <= 12.0, f"8 s 이어져야 하는 경고가 {took:.1f} s 만에 걸림"
+
+
+# ───────────────────────── F27. 조작의 쓰기가 실패하면 알린다 ─────────────────────────
+def _fault(r, dev, kind, sec):
+    now = r.c.monotonic()
+    r.rig.sims[dev].add_fault(kind, now, now + sec)
+
+
+F27_OPS = {
+    "button": ("plc", "no_response", "PLC_BUTTON", {"target": "s1", "on": True}, "Gun1 셔터 열기"),
+    "pump": ("plc", "no_response", "PLC_BUTTON", {"target": "ion", "on": True}, "Ionizer 켜기"),
+    "buzz": ("plc", "no_response", "BUZZ_STOP", {}, "부저 정지"),
+    "reset": ("plc", "no_response", "HEATER_RESET", {}, "히터 이상 리셋"),
+    "sv": ("plc", "no_response", "HEATER_SV", {"value": 120.0}, "히터 목표 120 °C"),
+    "on": ("plc", "no_response", "HEATER_ON", {"value": 120.0}, "히터 켜기"),
+    "filament": ("ig", "disconnect", "IG_FILAMENT", {"on": True}, "Filament 켜기"),
+}
+
+
+def _f27_go(r, op, got, fault=True):
+    dev, how, kind, args, _ = F27_OPS[op]
+
+    def go():
+        if fault:
+            _fault(r, dev, how, 4.0)
+        if op == "reset":
+            r.rig.heater.st = dict(r.rig.heater.st, fault=True, run=False)
+        t0 = r.c.monotonic()
+        got["res"], got["took"] = r.rig.core.command(kind, dict(args), cid="c-1", by="op@test"), r.c.monotonic() - t0
+    return go
+
+
+@pytest.mark.parametrize("op", list(F27_OPS))
+def test_f27_write_failure_is_reported(tmp_path, op):
+    """장비가 답하지 않는 순간의 조작 — 명령은 기다리지 않고 끝나고, 쓰기가 실패하면 어떤 조작이었는지 경고 사건이 한 번."""
+    r, got = R(tmp_path, dict(FAST)), {}
+    r.on(8, _f27_go(r, op, got))
+    r.run(30)
+    assert got["res"].ok and got["took"] < 0.01, (got["res"], got["took"])        # 명령 스레드를 막지 않는다
+    ev = _hub(r, "COMMAND_WRITE_FAILED")
+    assert len(ev) == 1, [e["message"] for e in ev]
+    assert ev[0]["level"] == "warn" and F27_OPS[op][4] in ev[0]["message"], ev[0]["message"]
+    ctx, d = ev[0]["context"], ev[0]["context"]["data"]
+    assert ctx["source"] == "app" and d["command"] == F27_OPS[op][2] and d["cmdId"] == "c-1" and d["by"] == "op@test"
+
+
+@pytest.mark.parametrize("op", list(F27_OPS))
+def test_f27_no_report_when_written(tmp_path, op):
+    r, got = R(tmp_path, dict(FAST)), {}
+    r.on(8, _f27_go(r, op, got, fault=False))
+    r.run(20)
+    assert got["res"].ok and _hub(r, "COMMAND_WRITE_FAILED") == []
+
+
+def test_f27_failed_off_is_announced_once_by_off_ledger(tmp_path):
+    """끄기는 끄기 기억이 알리고 스스로 다시 끈다 — 같은 실패를 두 번 알리지 않는다."""
+    r = R(tmp_path, dict(FAST))
+    r.on(5, lambda: r.plc.coils.__setitem__(A["s1"], True))
+    r.on(8, lambda: (_fault(r, "plc", "no_response", 4.0),
+                     r.rig.core.command("PLC_BUTTON", {"target": "s1", "on": False}))[1])
+    r.run(40)
+    assert _hub(r, "COMMAND_WRITE_FAILED") == []
+    assert len(_hub(r, "OUTPUT_OFF_PENDING")) == 1 and r.plc.coils[A["s1"]] is False
+
+
+def test_f27_button_cancelled_by_all_stop_says_so(tmp_path):
+    """ALL STOP 이 앞질러 버린 켜기 — 켜지지 않고, 정지 때문에 보내지 않았다고 남는다."""
+    r = R(tmp_path, dict(FAST))
+
+    def go():
+        r.rig.workers["plc"].submit(Request("write", lambda s: s.clock.wait_until(s.clock.monotonic() + 0.3), name="block",
+                                            exec_timeout_s=1.0))
+        a = r.rig.core.command("PLC_BUTTON", {"target": "s1", "on": True})
+        b = r.rig.core.command("ALL_STOP", {})
+        return a if not a.ok else b
+    r.on(8, go)
+    r.run(25)
+    assert r.plc.coils[A["s1"]] is False
+    ev = _hub(r, "COMMAND_WRITE_FAILED")
+    assert len(ev) == 1 and "Gun1 셔터 열기" in ev[0]["message"] and "정지" in ev[0]["message"], [e["message"] for e in ev]
+
+
+def test_f27_heater_target_is_applied_after_return(tmp_path):
+    """HEATER_SV 는 지령으로 기억되어(C15) 통신이 되면 다시 쓴다 — 사건 문구도 그렇게 말한다."""
+    r, got = R(tmp_path, dict(FAST)), {}
+    r.on(8, _f27_go(r, "sv", got))
+    r.run(30)
+    assert r.plc.regs[A["heater_sv"]] == 1200
+    assert "다시 씀" in _hub(r, "COMMAND_WRITE_FAILED")[0]["message"]
+
+
+# ───────────────────────── F28. 기록 — 자정·보관·NAS ─────────────────────────
+F28_COLS = ["ts", "a"]
+
+
+def _rec(tmp_path, **kw):
+    import datetime as dt
+    from v2.common.recorder import Recorder
+    return Recorder(tmp_path, F28_COLS, today_fn=lambda: dt.date(2026, 10, 17), **kw)
+
+
+def _rows(path, table="snapshot", col="ts"):
+    import sqlite3
+    if not path.is_file():
+        return []
+    db = sqlite3.connect(path)
+    try:
+        return [x[0] for x in db.execute(f"SELECT {col} FROM {table} ORDER BY {col}")]
+    finally:
+        db.close()
+
+
+def test_f28_midnight_open_failure_keeps_recording(tmp_path):
+    """자정에 새 날 DB 를 열지 못함 — 지난 날 DB 에 이어 쓰고, 열리게 되면 다음 쓰기에서 새 날 DB 로 넘어간다."""
+    r = _rec(tmp_path)
+    r.start()
+    try:
+        r.put_row({"ts": "2026-10-16T23:59:59", "a": 1})
+        assert r.flush()
+        blocked = tmp_path / "snap_20261017.sqlite"
+        blocked.mkdir()                                              # 그 이름으로는 DB 를 열 수 없다
+        r.put_row({"ts": "2026-10-17T00:00:00", "a": 2})
+        r.put_event("2026-10-17T00:00:00", "warn", "X", "t", "자정 사건")
+        assert r.flush()
+        assert r.write_errors >= 1 and "20261017" in r.last_error, (r.write_errors, r.last_error)
+        blocked.rmdir()
+        for k in range(1, 4):
+            r.put_row({"ts": f"2026-10-17T00:00:0{k}", "a": 2 + k})
+        r.put_event("2026-10-17T00:00:03", "info", "Y", "t", "뒤 사건")
+        assert r.flush()
+    finally:
+        r.stop()
+    old, new = tmp_path / "snap_20261016.sqlite", tmp_path / "snap_20261017.sqlite"
+    assert _rows(old) == ["2026-10-16T23:59:59", "2026-10-17T00:00:00"]                # 못 여는 동안의 행도 남는다
+    assert _rows(new) == ["2026-10-17T00:00:01", "2026-10-17T00:00:02", "2026-10-17T00:00:03"]
+    assert _rows(old, "events", "code") == ["X"] and _rows(new, "events", "code") == ["Y"]
+    assert (tmp_path / "snap_20261016.csv").is_file()                                  # 넘어간 뒤 지난 날 CSV
+
+
+def test_f28_item_dated_earlier_stays_in_current_day(tmp_path, monkeypatch):
+    """시계가 뒤로 바뀌어 전날 시각의 사건이 와도 지난 날 DB 로 되돌아가지 않는다(날마다 CSV 를 다시 만들지 않게)."""
+    r = _rec(tmp_path)
+    made = []
+    orig = r.export_csv
+    monkeypatch.setattr(r, "export_csv", lambda day: (made.append(day), orig(day))[1])
+    r.start()
+    try:
+        r.put_row({"ts": "2026-10-16T23:59:59", "a": 1})
+        for k in range(5):
+            r.put_row({"ts": f"2026-10-17T00:00:0{k}", "a": k})
+            r.put_event(f"2026-10-16T23:59:5{k}", "info", f"E{k}", "t", "시계가 뒤로 바뀐 뒤의 사건")
+        assert r.flush()
+    finally:
+        r.stop()
+    assert made == ["20261016"], made
+    assert _rows(tmp_path / "snap_20261017.sqlite", "events", "code") == ["E0", "E1", "E2", "E3", "E4"]
+
+
+def test_f28_staging_copies_are_pruned(tmp_path):
+    st = tmp_path / "staging"
+    st.mkdir()
+    for d in ("20250101", "20261016"):
+        (st / f"snap_{d}.sqlite").write_bytes(b"x")
+        (tmp_path / f"snap_{d}.sqlite").write_bytes(b"x")
+    r = _rec(tmp_path, retention_days=180)
+    r.prune()
+    assert sorted(p.name for p in st.iterdir()) == ["snap_20261016.sqlite"]
+    assert sorted(p.name for p in tmp_path.glob("snap_*")) == ["snap_20261016.sqlite"]
+
+
+def test_f28_nas_rounds_count_consecutive_failures(tmp_path):
+    """복사를 해 본 회차가 이어서 실패한 수 — 할 일이 없던 회차는 세지도, 지우지도 않는다."""
+    import shutil
+    nas, bad = tmp_path / "nas", {"on": True}
+    nas.mkdir()
+
+    def cp(a, b):
+        if bad["on"]:
+            raise OSError("NAS 끊김")
+        return shutil.copy2(a, b)
+    r = _rec(tmp_path / "local", nas_dir=nas, copy_fn=cp)
+    (tmp_path / "local" / "snap_20261016.csv").write_text("x", encoding="utf-8")
+    for _ in range(3):
+        r.nas_round(copy_today=False)
+    assert r.nas_fail_rounds == 3 and "NAS 끊김" in r.nas_last_error
+    bad["on"] = False
+    r.nas_round(copy_today=False)
+    assert r.nas_fail_rounds == 0
+    bad["on"] = True
+    r.nas_round(copy_today=False)                                     # 이미 복사됨 — 할 일 없음
+    assert r.nas_fail_rounds == 0
+
+
+def test_f28_nas_failure_and_recovery_events(tmp_path):
+    r = R(tmp_path, dict(FAST))
+    rec = r.rig.recorder
+
+    def fail(n):
+        rec.nas_fail_rounds, rec.nas_last_error = n, "PermissionError(13, '거부')"
+    r.on(4, lambda: fail(2))
+    r.on(8, lambda: fail(3))
+    r.on(10, lambda: fail(5))
+    r.on(14, lambda: fail(0))
+    seen = {}
+    r.on(7, lambda: seen.setdefault("at7", len(_hub(r, "NAS_COPY_FAILED"))))
+    r.run(20)
+    assert seen["at7"] == 0                                           # 한두 번은 다음 회차가 다시 한다 — 알리지 않음
+    bad, ok = _hub(r, "NAS_COPY_FAILED"), _hub(r, "NAS_COPY_RECOVERED")
+    assert len(bad) == 1 and bad[0]["level"] == "warn" and "거부" in bad[0]["message"], bad
+    assert len(ok) == 1 and ok[0]["level"] == "info"
+
+
+def test_f28_hung_nas_copy_is_reported(tmp_path):
+    """복사 한 건이 끝나지 않음(SMB 멈춤) — 실패 수가 늘지 않아도 알린다."""
+    r = R(tmp_path, dict(FAST))
+    rec = r.rig.recorder
+    r.on(4, lambda: setattr(rec, "nas_busy_since", rec.mono_fn() - 3600.0))
+    r.on(8, lambda: setattr(rec, "nas_busy_since", None))
+    r.run(14)
+    assert len(_hub(r, "NAS_COPY_FAILED")) == 1 and len(_hub(r, "NAS_COPY_RECOVERED")) == 1
+
+
+def test_f28_today_copy_period_setting_is_used(tmp_path):
+    from v2.chk.sim.rig import ChkRig
+    from v2.common.clock import VirtualClock
+    rig = ChkRig(VirtualClock(), tmp_path, cfg={"NAS_TODAY_COPY_SEC": 120})
+    assert rig.recorder.nas_today_period_s == 120.0
+
+
+# ───────────────────────── F30. 설정을 적용하면 장비에도 쓴다 ─────────────────────────
+def _apply_cfg(r, version, **ch):
+    from v2.common.commands import Source
+    from v2.chk import params as P
+    from v2.chk.system import param_schema_hash
+    vals = {k: v for k, v in dict(r.rig.store.stored(), **ch).items() if k not in {p.key for p in P.PARAMS if p.scope.value == "secret"}}
+    return r.rig.core.command("CONFIG_APPLY", {"version": version, "values": vals, "requestedBy": "admin@test",
+                                               "schemaHash": param_schema_hash()}, source=Source.WEB)
+
+
+def test_f30_dc_protection_written_on_apply(tmp_path):
+    r = R(tmp_path, dict(FAST))
+    dc, seen = r.rig.sims["dc"], {}
+    r.on(4, lambda: _apply_cfg(r, 1, DC_MAX_VOLTAGE=550.0))
+    r.on(8, lambda: seen.setdefault("off", (dc.ovp, dc.ocp)))                      # 보호 쓰기 꺼짐 — 장비에 쓰지 않는다
+    r.on(9, lambda: _apply_cfg(r, 2, DC_MAX_VOLTAGE=550.0, DC_SET_PROTECTION=True))
+    r.on(13, lambda: seen.setdefault("on", (dc.ovp, dc.ocp)))
+    r.on(14, lambda: _apply_cfg(r, 3, DC_MAX_VOLTAGE=500.0, DC_MAX_CURRENT=0.8, DC_SET_PROTECTION=True))
+    r.run(20)
+    assert all(x.ok for x in r.results if x is not None and hasattr(x, "ok")), r.results
+    assert seen["off"] == (660.0, 2.2), seen
+    assert seen["on"] == (550.0, 1.0), seen
+    assert (dc.ovp, dc.ocp) == (500.0, 0.8)
+
+
+def test_f30_dc_protection_survives_reset_at_start(tmp_path):
+    """출력 켜기 순서의 *RST 가 OVP·OCP 를 기본값으로 되돌린다(매뉴얼 p.96) — 켜기 전에 설정값을 다시 써야 증착 중에도 걸려 있다."""
+    r = R(tmp_path, dict(FAST, DC_SET_PROTECTION=True, DC_MAX_VOLTAGE=580.0))
+    dc, seen = r.rig.sims["dc"], {}
+    r.on(2, lambda: seen.setdefault("connect", (dc.ovp, dc.ocp)))
+    _start_blocks(r, [_blk("gas_intro", ar=True, ar_flow=20.0, zero=False), _blk("power_on", dc_power=50.0, wait=True),
+                      _blk("main", sec=20)])
+    r.when(lambda: _main(r), lambda: seen.setdefault("main", (dc.ovp, dc.ocp, dc.out)))
+    r.run(200)
+    assert seen["connect"] == (580.0, 1.0) and seen["main"] == (580.0, 1.0, True), seen
+
+
+def test_f30_rfpulse_auto_off_written_on_apply(tmp_path):
+    r = R(tmp_path, dict(FAST, RFPULSE_ENABLED=True))
+    rfp, seen = r.rig.sims["rfpulse"], {}
+    r.on(4, lambda: seen.setdefault("before", rfp.auto_off_s))
+    r.on(5, lambda: _apply_cfg(r, 1, RFPULSE_REFP_AUTO_OFF_SEC=35, RFPULSE_ENABLED=True))
+    r.run(12)
+    assert seen["before"] == 20 and rfp.auto_off_s == 35
+
+
+def test_f30_failed_device_write_is_retried_until_written(tmp_path):
+    """적용한 순간 장비가 답하지 않음 — 한 번 알리고, 답하면 쓴다."""
+    r = R(tmp_path, dict(FAST))
+    dc = r.rig.sims["dc"]
+
+    def go():
+        _fault(r, "dc", "no_response", 6.0)
+        return _apply_cfg(r, 1, DC_MAX_VOLTAGE=500.0, DC_SET_PROTECTION=True)
+    r.on(5, go)
+    r.run(60)
+    assert (dc.ovp, dc.ocp) == (500.0, 1.0)
+    ev = _hub(r, "COMMAND_WRITE_FAILED")
+    assert len(ev) == 1 and "DC" in ev[0]["message"], [e["message"] for e in ev]
+
+
+def test_f30_heater_limits_written_on_apply(tmp_path):
+    """PLC 히터 한계값(설정 설명은 '연결·재기동·설정 적용 때') — 적용할 때 쓰고 되읽는다."""
+    r = R(tmp_path, dict(FAST))
+    seen = {}
+    r.on(4, lambda: seen.setdefault("before", (r.plc.regs[A["heater_ot_limit"]], r.plc.regs[A["heater_mv_limit"]])))
+    r.on(5, lambda: _apply_cfg(r, 1, HEATER_OT_LIMIT_C=730.0, HEATER_MV_LIMIT=1000))
+    r.run(12)
+    assert seen["before"] == (7500, 1200)
+    assert (r.plc.regs[A["heater_ot_limit"]], r.plc.regs[A["heater_mv_limit"]]) == (7300, 1000)
+
+
+def test_f30_lowered_mv_limit_caps_held_dac():
+    """DAC 를 고정해 둔 동안 운전 상한을 그 아래로 낮춤 — 고정값도 새 상한을 넘지 않는다."""
+    rig = Rig()
+    rig.d.heater_set_reg("heater_mv_limit", 900)
+    rig.second(2)
+    assert rig.sim.regs[A["heater_mv_limit"]] == 900
+    rig.cfg["HEATER_MV_LIMIT"] = 1000                                 # 고정값보다 높은 상한 — 고정값 유지
+    rig.d.apply_heater_limits()
+    rig.second(2)
+    assert rig.sim.regs[A["heater_mv_limit"]] == 900
+    rig.cfg["HEATER_MV_LIMIT"] = 800
+    rig.d.apply_heater_limits()
+    rig.second(6)
+    assert rig.sim.regs[A["heater_mv_limit"]] == 800
+    rig.done()
+
+
+def test_f30_spool_limit_applied(tmp_path):
+    from types import SimpleNamespace
+    from v2.chk.uplink import Spool
+    r = R(tmp_path, dict(FAST))
+    sp = Spool(tmp_path / "up", 5 * 1024 * 1024)
+
+    def go():
+        r.rig.uplink = SimpleNamespace(spool=sp, status=lambda: {"enabled": True})
+        return _apply_cfg(r, 1, UPLINK_SPOOL_MAX_MB=1)
+    r.on(4, go)
+    r.run(8)
+    assert sp.max_bytes == 1024 * 1024
+    sp.close()
+
+
+def test_f30_start_with_previous_config_is_reported(tmp_path):
+    """config_active.json 이 깨져 이전 버전으로 시작 — 웹에도 경고 사건."""
+    from v2.common.config_store import ACTIVE
+    from v2.chk import params as P
+    from v2.chk.app import EXIT_OK, App
+    from v2.chk.system import new_store, param_schema_hash
+    from v2.tests.test_app import _cfg_dir, _free_port
+    d = _cfg_dir(tmp_path, _free_port())
+    st = new_store(d)
+    st.load()
+    secret = {p.key for p in P.PARAMS if p.scope.value == "secret"}
+    for v, sec in ((1, 7.0), (2, 9.0)):
+        vals = {k: x for k, x in dict(st.stored(), HEATER_HOLD_REAPPLY_SEC=sec).items() if k not in secret}
+        assert st.apply(v, vals, param_schema_hash(), False).status != "rejected"
+    (d / ACTIVE).write_text("{ 깨짐", encoding="utf-8")
+    app = App(str(d), print_fn=lambda s: None)
+    assert app.start() == EXIT_OK
+    try:
+        ev = [m["data"] for m in app.system.hub.recent if m["type"] == "event" and m["data"]["code"] == "CONFIG_FALLBACK"]
+        assert app.store.version == 1 and app.store.source == "prev"
+        assert len(ev) == 1 and ev[0]["level"] == "warn" and "버전 1" in ev[0]["message"], ev
+    finally:
+        app.shutdown()

@@ -15,6 +15,7 @@ OFF 확인(S29): Sequence — OUTP OFF → 0.5 s → OUTP? 최대 DC_OFF_VERIFY_
   366-379). 그 사이 DC 를 다시 켰으면(공정이 출력 주인) 하지 않는다.
 출력 켜기(v1 _initialize_power_supply, DCpower.py:678-687·829-833): *RST → *CLS → APPLy → OUTP ON 을 120 ms 간격으로 보내고
   확인 없이 제어 루프 시작(on_on). 그 뒤 OUTP? 는 기록만(재시도 포함, 실패해도 시작은 성공) — 출력이 정말 안 나오면 S31A 가 중단.
+  *RST 는 OVP·OCP 도 기본값으로 되돌리므로(매뉴얼 p.96) DC_SET_PROTECTION 이 켜졌으면 APPLy 앞에 다시 쓴다(W-30 보완 F30).
 연결 때(매뉴얼 순서): *IDN? → SYST:ERR? 를 +0 까지(최대 10, 전부 이벤트) → OUTP?(dc.out 초기값) → FACT:LAST-STA?(읽기만 —
   FULLY 면 DC_LAST_STATE_FULLY) → VOLT:OVP:TRIP?·CURR:OCP:TRIP?(트립이면 DC_PROTECTION_TRIPPED). 쓰기 허용(prod·sim)이고
   DC_SET_PROTECTION 이면 VOLT:OVP·CURR:OCP 를 쓰고 되읽기(기본 끔 — bench 확인 뒤 켬).
@@ -23,12 +24,12 @@ bench: 질의는 *IDN?·SYST:ERR?·MEAS:ALL?·OUTP?·FACT:LAST-STA? 만, 상태�
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from v2.common.errsink import report_exc
 from v2.common.transport import Cancelled
 from v2.chk.devices import DC_DELIMITER_BYTES
-from v2.common.worker import SEQ_DONE, Request, Result, Sequence, Worker
+from v2.common.worker import SEQ_DONE, SETTING_SUBMIT_S, Request, Result, Sequence, Worker
 
 BENCH_QUERIES = frozenset({"*IDN?", "*SN?", "SYST:VERS?", "OUTP?", "KEYL?", "APPL?", "VOLT?", "CURR?", "VOLT:STEP?",
                            "CURR:STEP?", "VOLT:OVP?", "CURR:OCP?", "VOLT:OVP:TRIP?", "CURR:OCP:TRIP?", "VOLT:UVL?",
@@ -161,18 +162,30 @@ class DcDriver:
         for q, name in (("VOLT:OVP:TRIP?", "OVP"), ("CURR:OCP:TRIP?", "OCP")):
             if self._query(session, q) == "1":                         # 트립 중에는 출력이 나오지 않는다 [DC p.89-91]
                 self._emit("trip", f"{name} 트립 중이라 출력이 나오지 않음(해제는 사람이 앞면에서)", "DC_PROTECTION_TRIPPED")
-        if not self.writes_allowed:
+        if self.writes_allowed:
+            self._write_protection(session)
+
+    def _protection_cmds(self) -> List[str]:
+        return [f"VOLT:OVP {self.cfg['DC_MAX_VOLTAGE']:.2f}", f"CURR:OCP {self.cfg['DC_MAX_CURRENT']:.4f}"]
+
+    def _write_protection(self, session) -> None:
+        """OVP·OCP 를 설정(전압·전류 상한)으로 쓰고 되읽는다 — DC_SET_PROTECTION 이 켜졌을 때만. 연결 때와 설정 적용 때(F30)."""
+        if not self.cfg["DC_SET_PROTECTION"]:
             return
-        if self.cfg["DC_SET_PROTECTION"]:
-            ovp, ocp = self.cfg["DC_MAX_VOLTAGE"], self.cfg["DC_MAX_CURRENT"]
-            self._write(session, f"VOLT:OVP {ovp:.2f}")
-            self._write(session, f"CURR:OCP {ocp:.4f}")
-            b_ovp = float(self._query(session, "VOLT:OVP?"))
-            b_ocp = float(self._query(session, "CURR:OCP?"))
-            if abs(b_ovp - ovp) > 0.05 or abs(b_ocp - ocp) > 0.0005:
-                self._emit("protection", f"OVP/OCP 되읽기 {b_ovp}/{b_ocp} ≠ {ovp}/{ocp}", "VERIFY_MISMATCH")
-            else:
-                self._emit("protection", f"OVP {ovp} V·OCP {ocp} A 확인")
+        ovp, ocp = self.cfg["DC_MAX_VOLTAGE"], self.cfg["DC_MAX_CURRENT"]
+        for cmd in self._protection_cmds():
+            self._write(session, cmd)
+        b_ovp = float(self._query(session, "VOLT:OVP?"))
+        b_ocp = float(self._query(session, "CURR:OCP?"))
+        if abs(b_ovp - ovp) > 0.05 or abs(b_ocp - ocp) > 0.0005:
+            self._emit("protection", f"OVP/OCP 되읽기 {b_ovp}/{b_ocp} ≠ {ovp}/{ocp}", "VERIFY_MISMATCH")
+        else:
+            self._emit("protection", f"OVP {ovp} V·OCP {ocp} A 확인")
+
+    def apply_protection(self, on_done: Optional[Callable[[Result], None]] = None) -> None:
+        """설정을 적용한 뒤 장비에도 쓴다(W-30 보완 F30 — 예전에는 다음 연결 때까지 옛 값이 남았다)."""
+        self.worker.submit(Request("write", self._write_protection, deadline=self.clock.monotonic() + SETTING_SUBMIT_S,
+                                   exec_timeout_s=float(self.cfg["CONNECT_INIT_TIMEOUT_SEC"]), on_done=on_done, name="dc:OVP·OCP"))
 
     # ───────── 쓰기 ─────────
     def set_current(self, amps: float, tick=None, on_done: Optional[Callable[[Result], None]] = None,
@@ -190,7 +203,8 @@ class DcDriver:
     def start_output(self, v_limit: float, i_initial: float,
                      on_done: Optional[Callable[[str, Optional[str], list], None]] = None, tick=None,
                      on_on: Optional[Callable[[], None]] = None) -> None:
-        """*RST → *CLS → APPLy v,i → OUTP ON(120 ms 간격, v1 _initialize_power_supply) → on_on(제어 루프 시작) →
+        """*RST → *CLS → (DC_SET_PROTECTION 이면 OVP·OCP) → APPLy v,i → OUTP ON(120 ms 간격, v1 _initialize_power_supply) →
+        on_on(제어 루프 시작) →
         OUTP? 기록만(재시도 DC_OFF_VERIFY_TRIES — 실패해도 시작은 성공).
         tick 이 주어지면 그 tick 의 MEAS:ALL? 뒤(t0 + DC_CURR_WRITE_DELAY_MS)에 시작 — 쓰기가 측정을 막지 않게."""
         v = max(0.0, min(float(v_limit), self.cfg["DC_MAX_VOLTAGE"]))
@@ -232,8 +246,9 @@ class DcDriver:
                     return SEQ_DONE
             return fn
         self.running = True
-        self.worker.submit_sequence(Sequence("dc:start", [("*RST", w("*RST")), ("*CLS", w("*CLS")),
-                                                          ("APPLy", w(dc_appl_cmd(v, i))), ("ON", on)]
+        protect = [(c.split()[0], w(c)) for c in self._protection_cmds()] if self.cfg["DC_SET_PROTECTION"] else []
+        self.worker.submit_sequence(Sequence("dc:start", [("*RST", w("*RST")), ("*CLS", w("*CLS"))] + protect
+                                             + [("APPLy", w(dc_appl_cmd(v, i))), ("ON", on)]
                                              + [(f"OUTP? {k}", check(k)) for k in range(1, tries + 1)],
                                              gap_s=self.start_gap_s, step_timeout_s=self.step_timeout_s, on_done=on_done,
                                              confirms_link=False,

@@ -11,7 +11,7 @@ from v2.chk import params as P
 from v2.chk import safety_rules as SR
 from v2.chk import web_schema as W
 
-PINNED = (30, "92a58f3fd0e818212fe7d863536e779f18ea77b29496480d67ac9a276503522d")   # W-30 보완: 끄기 확인(offPending·OUTPUT_OFF_*)·ALL_STOP_RESEND_SEC·늦은 켜기 버림·MFC 끄기 기억
+PINNED = (30, "52a6849e27b14841e051863ebb871efa3cc86e1b9e1c9062db7b664ace1d2faf")   # W-30 보완: 끄기 확인(offPending·OUTPUT_OFF_*)·ALL_STOP_RESEND_SEC·늦은 켜기 버림·MFC 끄기 기억
 TOP = ["version", "hash", "paramSchemaHash", "configVersion", "overriddenKeys", "params", "crossRules", "dropped", "commands", "preconditions",
        "reasons", "plcButtons", "recipe", "blocks", "manual", "devParams", "adjust", "stopSequence", "allStopSequence", "outputOffSequence", "states", "events",
        "eventKinds", "eventSources", "paramGroups", "snapshot"]

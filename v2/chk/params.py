@@ -533,12 +533,12 @@ PARAMS: tuple = (
 
     # ───────────── DC Power ─────────────
     _p("DC_MAX_VOLTAGE", "dc", "DC 전압 상한", "V", F, 600.0, 0.0, 1000.0, safety=H,
-       src="lib/config.py:512 (고정값)", desc="DC 출력을 켤 때 장비에 주는 전압 상한으로, 장비 정격 이하로 둡니다. 'DC 연결 때 OVP·OCP 쓰기'를 켜면 OVP "
+       src="lib/config.py:512 (고정값)", desc="DC 출력을 켤 때 장비에 주는 전압 상한으로, 장비 정격 이하로 둡니다. 'DC 장비 OVP·OCP 쓰기'를 켜면 OVP "
                                                  "값으로도 씁니다.",
                                             note="APPL 전압 상한. 장비 정격 이하(X19)."),
     _p("DC_MAX_CURRENT", "dc", "DC 전류 상한", "A", F, 1.0, 0.0, 2.0, safety=H, src="lib/config.py:513 (고정값)",
         desc="DC 전류 설정의 상한으로, 정전류 제어는 전류를 이 값 위로 올리지 않습니다. 올리는 중 이 상한에 걸린 채 목표에 미치지 "
-             "않으면 'DC 상한 정체 시 유지로 넘김' 시간 뒤 유지 단계로 넘어가며, 'DC 연결 때 OVP·OCP 쓰기'를 켜면 OCP "
+             "않으면 'DC 상한 정체 시 유지로 넘김' 시간 뒤 유지 단계로 넘어가며, 'DC 장비 OVP·OCP 쓰기'를 켜면 OCP "
              "값으로도 씁니다."),
     _p("DC_MAX_POWER", "dc", "DC 파워 상한", "W", F, 500.0, 0.0, 1000.0, safety=H,
        src="lib/config.py:514 (고정값)", desc="레시피·수동 조작에서 넣을 수 있는 DC 파워의 최대값입니다. 공정 중 값을 바꿀 때도 이 값으로 검사합니다.",
@@ -609,11 +609,11 @@ PARAMS: tuple = (
     _p("DC_OFF_VERIFY_TRIES", "dc", "DC OFF 확인 횟수", "회", I, 3, 1, 10, safety=H,
        src="device/DCpower.py:38", desc="DC 출력 끄기를 보낸 뒤 출력 상태를 되물어 꺼짐을 확인하는 최대 횟수입니다. 응답이 없으면 끄기를 다시 보냅니다.",
                                    note="OUTP OFF 뒤 OUTP? 확인 횟수(무응답이면 OFF 재전송)."),
-    _p("DC_SET_PROTECTION", "dc", "DC 연결 때 OVP·OCP 쓰기", "", B, False, safety=H, src="v2 (사용자 결정 2026-10-15)",
-       desc="켜면 DC 에 연결할 때 장비의 OVP·OCP 를 'DC 전압 상한'·'DC 전류 상한'으로 쓰고 되읽어 확인합니다. 기본은 "
+    _p("DC_SET_PROTECTION", "dc", "DC 장비 OVP·OCP 쓰기", "", B, False, safety=H, src="v2 (사용자 결정 2026-10-15)",
+       desc="켜면 연결·설정 적용·출력 켜기 때 장비의 OVP·OCP 를 'DC 전압 상한'·'DC 전류 상한'으로 씁니다. 기본은 "
             "꺼짐이며, 형명과 공정의 실제 최대 전압·전류(점화 순간 포함)를 장비에서 확인한 뒤 켭니다.",
-       note="true 면 연결 때 쓰고 되읽는다(prod·sim). bench 에서 확인한 뒤 켠다. "
-            "VOLT:OVP=DC_MAX_VOLTAGE, CURR:OCP=DC_MAX_CURRENT."),
+       note="true 면 연결·설정 적용 때 쓰고 되읽는다(prod·sim). 출력 켜기 순서의 *RST 가 OVP·OCP 를 기본값으로 되돌리므로 그때도 다시 "
+            "쓴다(W-30 보완). bench 에서 확인한 뒤 켠다. VOLT:OVP=DC_MAX_VOLTAGE, CURR:OCP=DC_MAX_CURRENT."),
     _p("DC_OFF_RETRY_START_SEC", "dc", "DC OFF 미확인 재시도 첫 간격", "s", F, 10.0, 2.0, 600.0,
        src="device/DCpower.py:32", desc="DC 출력 끄기를 확인하지 못했을 때 끄기를 다시 시도하기까지의 첫 간격입니다. 실패할 때마다 두 배로 늘어나며 '끊김 기록 "
                                         "간격'까지 커집니다.",
@@ -736,9 +736,9 @@ PARAMS: tuple = (
                                                                              note="v1: 3회 × RF Pulse 폴링 5 s"),
     _p("RFPULSE_REFP_AUTO_OFF_SEC", "rfpulse", "CESAR Reflected 자동 차단 시간(명령 33)", "s", I, 20, 1, 255, safety=H,
        src="v2 (사용자 결정 2026-10-15)",
-       desc="CESAR 장비 자체의 Reflected 자동 차단 시간으로, 연결할 때 장비에 쓰고 되읽어 확인합니다. PC 가 멈췄을 때를 "
+       desc="CESAR 장비 자체의 Reflected 자동 차단 시간으로, 연결·설정 적용 때 장비에 쓰고 되읽어 확인합니다. PC 가 멈췄을 때를 "
             "위한 보조 차단이므로 'Reflected 초과 지속 시간'보다 길게 둡니다.",
-       note="prod 연결 때 장비에 쓰고 되읽는다(명령 33 쓰기·152 되읽기, bench 는 읽기만). 소프트웨어 "
+       note="prod 연결·설정 적용 때 장비에 쓰고 되읽는다(명령 33 쓰기·152 되읽기, bench 는 읽기만). 소프트웨어 "
             "판정(RFPULSE_REFP_SEC)보다 길어야 한다(X24)"),
     _p("RFPULSE_VERIFY_PULSE_CONFIG", "rfpulse", "펄스 설정 되읽기 불일치 시 중단", "", B, True,
        desc="RF Pulse 를 시작하거나 공정 중 펄스 설정을 바꾼 뒤 장비에서 되읽은 주파수·듀티가 요청과 다르면 RF Pulse 를 "

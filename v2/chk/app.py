@@ -282,6 +282,8 @@ class App:
             self.start_targets(s)
             self.start_keep_awake(s)
             s.start(ready_timeout_s=float(self.cfg["CONNECT_INIT_TIMEOUT_SEC"]) + 3.0)
+            if self.store.source == "prev":                # 콘솔·로그만이 아니라 웹에도(W-30 보완 F30)
+                s.config_fallback(self.store.version, "; ".join(self.store.notes))
             down = [k for k, w in s.workers.items() if s.enabled[k] and not w.ready]
             msg = "장비 연결: " + ", ".join(f"{k} {'준비' if s.workers[k].ready else '연결 안 됨(재시도 중)'}"
                                          for k in s.workers if s.enabled[k])

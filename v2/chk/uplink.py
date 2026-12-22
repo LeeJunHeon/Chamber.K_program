@@ -250,6 +250,11 @@ class Spool:
                     pass
 
     # ── 쓰기·읽기 ──
+    def set_max(self, max_bytes: int) -> None:
+        """상한 바꾸기(설정 적용 때 — W-30 보완 F30). 지금 넘치는 것은 다음 넣기에서 버린다."""
+        with self._lock:
+            self.max_bytes = int(max_bytes)
+
     def put(self, env: dict) -> int:
         """넣기 — 상한을 넘으면 낮은 것부터(같으면 오래된 것부터) 버린다. 버린 수를 돌려준다."""
         line = dumps_json(env)

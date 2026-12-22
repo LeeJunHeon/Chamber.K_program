@@ -84,6 +84,7 @@ class WorkerEvent:
 
 
 CONNECT_RETRY_PAUSE_S = 0.3        # 연결 초기화 무응답 뒤 다시 하기 전 쉼(기본 — Worker(connect_retry_pause_s=…)로 바꾼다)
+SETTING_SUBMIT_S = 5.0             # 설정을 적용해 장비에 쓰는 요청이 대기열에서 기다릴 수 있는 시간(실패하면 ChkSystem 이 다시 낸다)
 
 class Session:
     """드라이버가 요청 하나 동안 쓰는 입출력. deadline·취소가 자동으로 걸린다."""

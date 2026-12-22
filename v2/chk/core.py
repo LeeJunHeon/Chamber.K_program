@@ -23,6 +23,9 @@
 - 컨트롤러 값(W-22 E): DEVICE_PARAMS_READ → MFC 드라이버 params_request(질의만 — bench 도 받는다, 공정 중이면 끝난 뒤 읽음).
   DEVICE_PARAM_WRITE(관리자 — 웹이 role 로) → 대기·적재 상태에서 공정·정지 순서·남은 출력 정리·수동 조작·히터 레시피·히터 가스가
   없을 때만, 범위는 dev_params.check_write, 앞 바꾸기를 확인하는 중이면 DEVICE_PARAM_BUSY. bench·노트북은 받지 않는다.
+- 조작의 쓰기 결과(W-30 보완 F27): 명령은 쓰기를 큐에 넣고 바로 끝난다(명령 스레드를 막지 않는다). PLC_BUTTON 켜기·BUZZ_STOP·
+  HEATER_RESET·HEATER_SV·HEATER_ON·IG_FILAMENT 의 쓰기가 뒤에 실패하면 어떤 조작이었는지 on_write_failed 로 한 번 알린다
+  (ChkSystem → 경고 사건 COMMAND_WRITE_FAILED). PLC 버튼·히터 끄기는 드라이버의 끄기 기억이 알리고 스스로 다시 끈다.
 """
 from __future__ import annotations
 
@@ -40,6 +43,12 @@ from v2.chk import recipe as RC
 
 
 NO_DEVICE_WRITE = tuple(c.kind for c in C.COMMANDS if c.bench_ok)   # bench 에서도 받는 명령(commands.CommandDef.bench_ok)
+# 쓰기가 실패한 까닭(worker Status → 글) — 조작의 쓰기 결과(W-30 보완 F27)
+WRITE_FAIL_WHY = {"link_down": "통신 끊김", "fail": "쓰기 실패", "timeout": "응답 없음", "expired": "통신이 밀려 제때 보내지 못함",
+                  "cancelled": "정지 명령이 먼저 나와 보내지 않음", "rejected": "쓰기를 막음"}
+OPENS = ("rv", "fv", "mv", "vent", "ar_valve", "o2_valve", "ms", "s1", "s2")      # 켜기 = 열기인 PLC 버튼
+PUSHES = ("door_up", "door_down", "buzz_stop")                                      # 이름이 곧 동작인 PLC 버튼
+TRY_AGAIN = "상태를 확인하고 필요하면 다시 조작하세요"
 
 
 @dataclass
@@ -72,6 +81,7 @@ class ChkCore:
         self.links = links
         self.on_result = on_result
         self.on_error = None                    # (where, 예외) — INTERNAL_ERROR 알림(W-29 N, ChkSystem 이 붙인다)
+        self.on_write_failed: Optional[Callable[..., None]] = None    # (문구, **자료) — 조작의 쓰기 실패(F27, ChkSystem 이 붙인다)
         self.config = config                    # system.ConfigApply(없으면 설정 명령은 UNKNOWN_COMMAND)
         self.writes_allowed = writes_allowed
         self._lock = threading.Lock()
@@ -98,10 +108,10 @@ class ChkCore:
                 pass
         try:
             if kind == "ALL_STOP":
-                r = self._run(kind, args, source, by)
+                r = self._run(kind, args, source, by, cid)
             else:
                 with self._lock:
-                    r = self._run(kind, args, source, by)
+                    r = self._run(kind, args, source, by, cid)
         except Rejected as e:
             r, detail = e.reason, e.detail
         except Exception as e:                    # traceback 로그 + error 사건(W-29 N)
@@ -117,7 +127,30 @@ class ChkCore:
                 report_exc(self.on_error, "core.on_result", e)
         return res
 
-    def _run(self, kind: str, a: dict, source: Source, by: str = "") -> Optional[str]:
+    def _watch(self, kind: str, what: str, then: str, by: str, cid: Any) -> Callable[[Any], None]:
+        """조작 하나가 낸 쓰기들의 on_done — 하나라도 실패하면 어떤 조작이 장비에 가지 않았는지 한 번 알린다(F27)."""
+        said = []
+
+        def done(res) -> None:
+            if res.status == "ok" or said:
+                return
+            said.append(True)
+            why = WRITE_FAIL_WHY[res.status]
+            tail = "" if res.status == "cancelled" else f" · {then}"
+            if self.on_write_failed is not None:
+                self.on_write_failed(f"조작이 장비에 전달되지 않음: {what} ({why}){tail}", command=kind, what=what,
+                                     cmdId=None if cid is None else str(cid), by=by, status=res.status,
+                                     error=(res.error or res.reason or "")[:200])
+        return done
+
+    @staticmethod
+    def _button_text(target: str, on: bool) -> str:
+        label = next((b.label for b in C.PLC_BUTTONS if b.target == target), target)
+        if target in PUSHES:
+            return label
+        return f"{label} " + (("열기" if on else "닫기") if target in OPENS else ("켜기" if on else "끄기"))
+
+    def _run(self, kind: str, a: dict, source: Source, by: str = "", cid: Any = None) -> Optional[str]:
         p, h = self.process, self.heater
         state = p.state
         manual = bool(getattr(p, "manual", False))
@@ -145,7 +178,8 @@ class ChkCore:
         if kind == "BUZZ_STOP":
             if not self._plc_up():
                 return "LINK_DOWN"
-            self.plc.set_button("buzz_stop", True, by="hmi" if source == Source.HMI else "web")
+            self.plc.set_button("buzz_stop", True, self._watch(kind, "부저 정지", TRY_AGAIN, by, cid),
+                                by="hmi" if source == Source.HMI else "web")
             self._note_plc_manual("buzz_stop", True, source, by)
             return None
         if kind in ("PROCESS_START", "RECIPE_START"):
@@ -201,7 +235,9 @@ class ChkCore:
             if not self._plc_up():
                 return "LINK_DOWN"
             btn = {b.target: b for b in C.PLC_BUTTONS}[a["target"]]
-            self.plc.set_button(btn.addr, bool(a["on"]), by="hmi" if source == Source.HMI else "web")
+            on = bool(a["on"])                             # 끄기의 실패는 끄기 기억이 알리고 다시 끈다(OUTPUT_OFF_PENDING)
+            self.plc.set_button(btn.addr, on, self._watch(kind, self._button_text(btn.target, on), TRY_AGAIN, by, cid)
+                                if on else None, by="hmi" if source == Source.HMI else "web")
             self._note_plc_manual(btn.target, bool(a["on"]), source, by)
             return None
         if kind == "HEATER_RECIPE_RUN" and "steps" not in a:
@@ -211,7 +247,7 @@ class ChkCore:
             a = dict(a, name=r["name"], steps=r["rows"], gas=r.get("gas"))
         if kind in ("HEATER_ON", "HEATER_OFF", "HEATER_SV", "HEATER_RESET", "HEATER_STOP", "HEATER_GAS_RELEASE",
                     "HEATER_RECIPE_RUN", "HEATER_RECIPE_STOP", "HEATER_RECIPE_HOLD", "HEATER_RECIPE_SKIP"):
-            return self._heater(kind, a)
+            return self._heater(kind, a, by, cid)
         if kind in ("DEVICE_PARAMS_READ", "DEVICE_PARAM_WRITE"):
             return self._dev_params(kind, a, by)
         if kind == "IG_FILAMENT":
@@ -221,7 +257,10 @@ class ChkCore:
                                       self.cfg.get("LOCAL_HMI_CONTROL"))
             if why:
                 return why
-            (self.ig.filament_on if a.get("on") else self.ig.filament_off)()
+            if a.get("on"):
+                self.ig.filament_on(self._watch(kind, "Filament 켜기", TRY_AGAIN, by, cid))
+            else:
+                self.ig.filament_off(self._watch(kind, "Filament 끄기", "꺼짐이 읽힐 때까지 다시 보냄", by, cid))
             return None
         return "UNKNOWN_COMMAND"
 
@@ -286,7 +325,7 @@ class ChkCore:
         if (p.active or p.state == "STOPPING") and hasattr(p, "note_plc_manual"):
             p.note_plc_manual(target, on, getattr(source, "value", str(source)), by=by or None)
 
-    def _heater(self, kind: str, a: dict) -> Optional[str]:
+    def _heater(self, kind: str, a: dict, by: str = "", cid: Any = None) -> Optional[str]:
         h, p, c = self.heater, self.process, self.cfg
         st = h.st
         if kind not in ("HEATER_STOP", "HEATER_RECIPE_STOP", "HEATER_GAS_RELEASE") and not c["HEATER_ENABLED"]:
@@ -325,19 +364,21 @@ class ChkCore:
                 why = self.safety.check_mv(self.safety.plc_view())       # 히터 가스도 MV 열림·인터록(v1 main.py:3158·1692)
                 if why:
                     return why
-            return self._why(h, lambda: h.manual_on(float(a["value"]), gas if (gas["use_ar"] or gas["use_o2"]) else None))
+            return self._why(h, lambda: h.manual_on(float(a["value"]), gas if (gas["use_ar"] or gas["use_o2"]) else None,
+                                                    on_done=self._watch(kind, "히터 켜기", TRY_AGAIN, by, cid)))
         if kind == "HEATER_OFF":
             h.manual_off()
             return None
         if kind == "HEATER_SV":
-            h.set_sv(float(a["value"]))
+            v = float(a["value"])
+            h.set_sv(v, on_done=self._watch(kind, f"히터 목표 {v:g} °C", "통신이 돌아오면 다시 씀", by, cid))
             return None
         if kind == "HEATER_RESET":
             if not st.get("fault"):
                 return "HEATER_NOT_FAULT"
             if st.get("run"):
                 return "HEATER_RUN_ON"
-            self.plc.heater_reset()
+            self.plc.heater_reset(self._watch(kind, "히터 이상 리셋", TRY_AGAIN, by, cid))
             return None
         if kind == "HEATER_GAS_RELEASE":
             if not h.atm.is_active():

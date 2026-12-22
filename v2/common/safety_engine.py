@@ -262,7 +262,11 @@ class SafetyEngine:
 
     # ───────── 평가 ─────────
     def evaluate(self, where: str, t: float, view: Any, ctx: Any) -> List[str]:
-        """where 규칙을 평가하고 발동한 규칙 id 를 우선순위 순으로 돌려준다(조치는 이 안에서 실행)."""
+        """where 규칙을 평가하고 발동한 규칙 id 를 우선순위 순으로 돌려준다(조치는 이 안에서 실행).
+        t 는 지속 판정에 쓰는 시각(monotonic — 벽시계가 바뀌어도 '몇 초 이어지면'이 그대로), 사건에 적는 시각은 view.wall
+        (없으면 t). W-30 보완 F29."""
+        at = getattr(view, "wall", None)
+        at = t if at is None else at
         fire: List[LiveRule] = []
         release: List[LiveRule] = []
         with self._lock:
@@ -281,7 +285,7 @@ class SafetyEngine:
                 try:
                     c = r.cond(view, ctx)
                 except Exception as e:
-                    self._emit(SafetyEvent("error", r.id, "", f"조건 계산 실패 {e!r}", "warn", t))
+                    self._emit(SafetyEvent("error", r.id, "", f"조건 계산 실패 {e!r}", "warn", at))
                     c = None
                 was_since = p.since
                 p.hold_s = r.hold_s(self.cfg)
@@ -294,12 +298,12 @@ class SafetyEngine:
                     self._fired[r.id] = False
                     release.append(r)
                 elif c is False and was_since is not None and not self._fired.get(r.id) and r.blip_code:
-                    self._emit(SafetyEvent("blip", r.id, r.blip_code, f"{t - was_since:.2f} s 만에 풀림(기록만)", "info", t))
+                    self._emit(SafetyEvent("blip", r.id, r.blip_code, f"{t - was_since:.2f} s 만에 풀림(기록만)", "info", at))
         fire.sort(key=lambda r: (PRIO[r.cls], r.order))
         done: List[str] = []
         for r in fire:
             try:
-                self._fire(r, t, view, ctx)
+                self._fire(r, at, view, ctx)
                 done.append(r.id)
             except Exception as e:                    # 이 규칙만 실패 — 다른 규칙 조치는 그대로(W-27 D)
                 with self._lock:
@@ -311,14 +315,14 @@ class SafetyEngine:
                 if r.cls == "abort" and r.id not in self._fallback_done:
                     self._fallback_done.add(r.id)
                     self._emit(SafetyEvent("error", r.id, "RULE_ACTION_FAILED", f"{r.id} 중단 조치 실패 — 공정 출력 끄기로 대신",
-                                           "error", t))
+                                           "error", at))
                     self.output_off(f"{r.id} 중단 조치 실패", "RULE_ACTION_FAILED")      # W-30 B(펌프·밸브는 그대로)
         for r in release:
             self._fallback_done.discard(r.id)
-            self._emit(SafetyEvent("released", r.id, "", "", "info", t))
+            self._emit(SafetyEvent("released", r.id, "", "", "info", at))
             try:
                 for a in r.on_release(view, ctx):
-                    self._do(a, r.id, t)
+                    self._do(a, r.id, at)
             except Exception as e:
                 self._internal("release", e, rule=r.id, text=f"{r.id} 해제 조치")
         return done

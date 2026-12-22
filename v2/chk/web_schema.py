@@ -123,6 +123,18 @@
                 safety output_off(error AUTO_OUTPUT_OFF)·plc uncommanded_change(warn)·commanded_change·input_change·
                 change_track_error(info), 사유 AUTO_OUTPUT_OFF·PLC_UNCOMMANDED_CHANGE·PLC_COMMANDED_CHANGE·PLC_INPUT_CHANGE,
                 새 설정 PLC_CMD_ATTRIB_SEC·PLC_CHANGE_GROUP_SEC, W-27 설정·사유 이름을 ALL STOP → 공정 출력 끄기로
+                버전 30(W-30 보완): 끄기 보장 2차 — 새 설정 ALL_STOP_RESEND_SEC(펌프·MV 를 다시 끄는 시간),
+                state.offPending [{name, label, process, sinceS}](끄기를 냈는데 꺼짐을 확인하지 못한 PLC 출력),
+                state.run.paused.opening(재개를 눌러 셔터가 열리기를 기다리는 중), PROCESS_ADJUST process.main_remaining 의 no(수정한
+                블록 번호 — 지금 블록과 다르면 ADJUST_STALE), run_end summary shutterClosedSec(증착 중 셔터가 닫혀 있던 초).
+                사유 거부 OUTPUT_OFF_UNCONFIRMED·ADJUST_STALE, 중단 DC_START_FAILED·HEATER_RUN_WRITE_FAILED, 기록 OUTPUT_OFF_PENDING·
+                OUTPUT_OFF_APPLIED·OUTPUT_OFF_EXPIRED·MFC_OFF_PENDING·HEATER_GAS_CANCELLED·HEATER_REG_MISMATCH·
+                RESUME_SHUTTER_NOT_OPEN·PAUSE_SHUTTER_NOT_CLOSED·SHUTTER_CLOSED_IN_MAIN·COMMAND_WRITE_FAILED·CLOCK_CHANGED·
+                NAS_COPY_FAILED·NAS_COPY_RECOVERED·CONFIG_FALLBACK.
+                사건 종류 plc output_off_pending(error)·output_off_applied·output_off_expired·write_dropped·heater_reg_rewrite·
+                heater_reg_mismatch·heater_reg_ok, ig filament_dropped·filament_off_kept, mfc off_pending·off_resumed,
+                app command_write_failed(data command·what·cmdId·by·status)·clock_changed(data step_s)·nas_copy_failed·
+                nas_copy_recovered·config_fallback(data version)
   crossRules    키 사이 규칙 설명 · dropped v2 에서 뺀 v1 키
   commands      명령(종류·경로·역할·허용 상태·조건·인자·benchOk) · preconditions · reasons(사유 코드) · plcButtons.
                 benchOk = bench(장비 쓰기 금지)에서도 받는 명령 — false 인 명령은 bench 에서 BENCH_READ_ONLY 로 거부된다
@@ -220,6 +232,9 @@ EVENT_LABEL: Dict[tuple, str] = {
     ("app", "internal_error_repeated"): "같은 처리 오류 반복", ("app", "tick_stalled"): "1초 처리 멈춤",
     ("app", "thread_died"): "프로그램 처리 멈춤",
     ("app", "recorder_failed"): "기록 저장 실패", ("app", "recorder_recovered"): "기록 저장 복구",
+    ("app", "command_write_failed"): "조작이 장비에 전달되지 않음", ("app", "clock_changed"): "노트북 시계 바뀜",
+    ("app", "nas_copy_failed"): "NAS 복사 실패", ("app", "nas_copy_recovered"): "NAS 복사 복구",
+    ("app", "config_fallback"): "이전 설정으로 시작",
     ("process", "targets"): "장착 타겟 채움", ("inventory", "targets_read_failed"): "장착 타겟 읽기 실패",
     ("inventory", "targets_read_ok"): "장착 타겟 읽기 복구", ("inventory", "targets_changed"): "장착 타겟 바뀜",
     ("dc", "identity"): "장비 확인", ("dc", "syst_err"): "장비 자체 오류 기록", ("dc", "last_state"): "전원 복귀 때 출력 설정",
@@ -326,6 +341,11 @@ EVENT_DESC: Dict[tuple, str] = {
     ("plc", "change_track_error"): "PLC 값 변화를 비교하다 오류가 났습니다. 제어는 그대로입니다.",
     ("app", "recorder_failed"): "노트북 기록 파일에 저장하지 못하고 있습니다. 제어는 그대로이며, 노트북 저장 공간과 기록 폴더를 확인하세요.",
     ("app", "recorder_recovered"): "노트북 기록 파일에 다시 저장합니다. 실패한 동안의 기록은 빠져 있습니다.",
+    ("app", "command_write_failed"): "누른 조작이나 적용한 설정의 쓰기가 실패했습니다. 상태를 보고 필요하면 다시 조작하세요.",
+    ("app", "clock_changed"): "노트북 시계가 한 번에 1초 넘게 바뀌었습니다. 공정과 1초 처리는 그대로이고, 기록 시각은 겹치지 않게 이어 적습니다.",
+    ("app", "nas_copy_failed"): "기록 파일을 NAS 로 복사하지 못하고 있습니다. 노트북 기록은 그대로이니 NAS 와 네트워크를 확인하세요.",
+    ("app", "nas_copy_recovered"): "기록 파일을 다시 NAS 로 복사합니다. 밀린 파일도 이어서 복사합니다.",
+    ("app", "config_fallback"): "마지막으로 적용한 설정 파일을 읽지 못해 이전 설정으로 시작했습니다. 설정을 확인하고 다시 적용하세요.",
     ("inventory", "targets_read_failed"): "재고관리에서 장착 타겟을 읽지 못했습니다. 공정은 그대로 진행합니다.",
     ("inventory", "targets_read_ok"): "재고관리에서 장착 타겟을 다시 읽었습니다.",
     ("inventory", "targets_changed"): "재고관리의 Gun1·Gun2 장착 타겟이 바뀌었습니다.",
@@ -463,6 +483,9 @@ EVENT_KINDS: tuple = (
     ("ig", "filament_dropped", "늦은 Filament 명령 버림", _D), ("ig", "filament_off_kept", "Filament 다시 끄기 확인", _M),
     ("mfc", "off_pending", "MFC 끄기 연결 뒤 적용", _M), ("mfc", "off_resumed", "MFC 끄기 다시 보냄", _M),
     ("app", "recorder_failed", "기록 저장 실패", _M), ("app", "recorder_recovered", "기록 저장 복구", _M),
+    ("app", "command_write_failed", "조작이 장비에 전달되지 않음", _M), ("app", "clock_changed", "노트북 시계 바뀜", _M),
+    ("app", "nas_copy_failed", "NAS 복사 실패", _M), ("app", "nas_copy_recovered", "NAS 복사 복구", _M),
+    ("app", "config_fallback", "이전 설정으로 시작", _M),
     ("process", "targets", "장착 타겟 채움", _M),
     ("inventory", "targets_read_failed", "장착 타겟 읽기 실패", _M), ("inventory", "targets_read_ok", "장착 타겟 읽기 복구", _D),
     ("inventory", "targets_changed", "장착 타겟 바뀜", _D),
