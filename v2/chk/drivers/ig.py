@@ -221,6 +221,12 @@ class IgDriver:
         self._expect: Optional[str] = None              # "on" / "off"
         self._deadline: Optional[float] = None
         self._sent = False
+        # W-30 보완 B5 — 요청 세대(미뤄 둔 A 는 보내기 직전에 최신일 때만)와 끄기 유지(마지막 요청이 끄기면 꺼짐이 읽힐 때까지 B)
+        self._fil_gen = 0
+        self._want_off_since: Optional[float] = None    # 마지막 요청이 끄기 — 그 뒤 E 에서 꺼짐이 읽히면 None
+        self._b_try: Optional[float] = None             # 마지막 B 시도(보냄·실패) 시각
+        self._b_inflight = False
+        self._off_resends = 0
         worker.on_connect = self._identify
 
     def _emit(self, kind: str, detail: str, reason: Optional[str] = None, ok: Optional[bool] = None) -> None:
@@ -269,7 +275,8 @@ class IgDriver:
         self._emit("identity_ok", f"F → {lines[0]}")
 
     def source_read(self, session, seq: int) -> Dict[str, Any]:
-        if self.clock.monotonic() < self._e_block_until:
+        t_e = self.clock.monotonic()
+        if t_e < self._e_block_until:
             raise IgSkip("A·B 직후 — E 보내지 않음")
         try:
             r = parse_status(self._query(session, "E"))
@@ -278,6 +285,10 @@ class IgDriver:
             raise
         self.last = r
         self.last_wall = self.clock.wall()
+        if self._want_off_since is not None and not r.filament and t_e >= self._want_off_since:
+            if self._off_resends:
+                self._emit("filament_off_kept", f"다시 보낸 B 뒤 Filament 꺼짐 확인({self._off_resends}회 다시 보냄)")
+            self._want_off_since, self._off_resends = None, 0
         if r.filament and r.emission:
             if self.emission_since is None:
                 self.emission_since = self.clock.wall()
@@ -298,6 +309,13 @@ class IgDriver:
     def _filament(self, ch: str, on_done) -> None:
         now = self.clock.monotonic()
         action = "on" if ch == "A" else "off"
+        self._fil_gen += 1
+        gen = self._fil_gen
+        if ch == "B":
+            self._want_off_since, self._off_resends = now, 0
+            self._b_try = now
+        else:
+            self._want_off_since = None                  # 나중의 켜기가 이긴다
         not_before = None
         if ch == "A" and self._last_b is not None:
             nb = self._last_b + self.cfg["IG_RELIGHT_LOCKOUT_SEC"]
@@ -309,6 +327,9 @@ class IgDriver:
                                                  else self.cfg["IG_FILAMENT_OFF_TIMEOUT_SEC"])
 
         def fn(session):
+            if gen != self._fil_gen:                     # 뒤에 다른 Filament 요청이 나옴 — 미뤄 둔 A 를 B 뒤에 보내지 않는다
+                self._emit("filament_dropped", f"뒤에 나온 Filament 요청 때문에 {ch} 를 보내지 않음")
+                return
             self._write(session, ch, FILAMENT_COMMANDS)
             t = self.clock.monotonic()
             self._sent = True
@@ -322,7 +343,7 @@ class IgDriver:
             self._emit("filament_sent", f"{ch} 보냄")
 
         def done(res: Result) -> None:
-            if res.status != "ok":
+            if res.status != "ok" and gen == self._fil_gen:       # 앞선 요청의 실패가 뒤 요청의 기대를 지우지 않게
                 self._finish(action, False, f"{ch} 보내지 못함: {res.reason or res.status}")
             if on_done:
                 on_done(res)
@@ -343,7 +364,33 @@ class IgDriver:
         self.last_result = (action, ok, detail, self.clock.monotonic())    # 공정 엔진이 결과를 본다
         self._emit("filament_result", f"{action}: {detail}", None if ok else "IG_FILAMENT_FAILED_CMD", ok)
 
+    def _resend_b(self) -> None:
+        """끄기 유지(W-30 보완 B5) — 마지막 요청이 끄기인데 꺼짐이 읽히지 않음: 전환 무응답 유예가 지날 때마다 B 를 다시.
+        점화 중(A 뒤 무응답 구간)에 낸 B 를 장비가 무시했거나 끊겨 버려진 B 를 재연결 뒤 이어서 보낸다."""
+        gen = self._fil_gen
+        self._b_try, self._b_inflight = self.clock.monotonic(), True
+        self._off_resends += 1
+
+        def fn(session):
+            if gen != self._fil_gen or self._want_off_since is None:
+                return
+            self._write(session, "B", FILAMENT_COMMANDS)
+            t = self.clock.monotonic()
+            self._e_block_until = t + self.e_block_s
+            self.worker.suppress(t + self.cfg["IG_FILAMENT_SWITCH_QUIET_SEC"], "필라멘트 끄는 중")
+            self._last_b = self._b_try = t
+            self._emit("filament_sent", f"B 다시 보냄({self._off_resends}회째 — 꺼짐이 아직 읽히지 않음)")
+
+        def done(res: Result) -> None:
+            self._b_inflight = False
+        self.worker.submit(Request("write", fn, deadline=self.clock.monotonic() + FILAMENT_SUBMIT_S, on_done=done,
+                                   name="ig:B 다시", confirms_link=False))
+
     def on_tick(self, tick=None) -> None:
+        if (self._want_off_since is not None and self.writes_allowed and not self._b_inflight and self.worker.connected
+                and self._b_try is not None
+                and self.clock.monotonic() - self._b_try >= float(self.cfg["IG_FILAMENT_SWITCH_QUIET_SEC"])):
+            self._resend_b()
         if self._expect is not None and self._deadline is not None and self.clock.monotonic() > self._deadline:
             r = self.last
             code = r.err_code if r is not None else None

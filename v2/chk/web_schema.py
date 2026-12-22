@@ -162,7 +162,7 @@ from v2.chk import recipe as RC
 from v2.chk import safety_rules as SR
 from v2.chk import snapshot_fields as SF
 
-EXPORT_VERSION = 29
+EXPORT_VERSION = 30
 
 # 웹이 받는 공정 기록 이벤트(ProcEvent kind → data 키) — 웹 단계에서 그대로 event·run_* 메시지로 올린다
 EVENTS: tuple = (
@@ -302,6 +302,10 @@ EVENT_DESC: Dict[tuple, str] = {
     ("process", "targets"): "레시피에 타겟 이름이 비어 있어 재고관리의 장착 타겟으로 채웠습니다. 공정 기록에 남습니다.",
     ("mfc", "params_changed"): "프로그램이 바꾸지 않은 MFC 컨트롤러 값이 달라졌습니다. 장비 앞면에서 바꿨는지 확인하세요.",
     ("plc", "rf_write_dropped"): "RF 를 끈 뒤 늦게 실행된 RF 출력 쓰기를 버렸습니다. RF 가 다시 켜지지 않게 한 것입니다.",
+    ("plc", "output_off_pending"): "PLC 통신이 끊겨 끄기를 확인하지 못한 출력이 있습니다. 통신이 돌아오면 자동으로 끕니다.",
+    ("plc", "output_off_applied"): "통신이 돌아와 기다리던 출력 끄기를 확인했습니다.",
+    ("plc", "output_off_expired"): "끄기를 낸 뒤 정한 시간 안에 통신이 돌아오지 않아 펌프·밸브를 그대로 두었습니다.",
+    ("plc", "write_dropped"): "끄기를 낸 뒤 늦게 실행된 켜기 쓰기를 버렸습니다. 꺼진 출력이 다시 켜지지 않게 한 것입니다.",
     ("app", "keep_awake_on"): "운전 중이라 장비 노트북이 절전 모드로 들어가지 않게 막기 시작했습니다.",
     ("app", "keep_awake_off"): "절전 막기를 풀었습니다.",
     ("app", "power_settings"): "덮개를 닫거나 오래 쓰지 않으면 절전되는 전원 설정이라 운전 중에 노트북이 멈출 수 있습니다.",
@@ -349,6 +353,10 @@ EVENT_DESC: Dict[tuple, str] = {
     ("ig", "identity_ok"): "Ion Gauge 응답을 확인했습니다.",
     ("ig", "filament_sent"): "Filament 켜기·끄기 명령을 보냈습니다.",
     ("ig", "filament_result"): "Filament 가 실제로 켜지거나 꺼졌는지 확인했습니다.",
+    ("mfc", "off_pending"): "MFC 통신이 오래 끊겨 유량 끄기·배기를 못 보냈습니다. 연결되면 바로 다시 보냅니다.",
+    ("mfc", "off_resumed"): "다시 연결된 MFC 에 미뤄 둔 유량 끄기·배기를 보냈습니다.",
+    ("ig", "filament_dropped"): "뒤에 다른 Filament 요청이 나와 앞선 명령을 보내지 않았습니다.",
+    ("ig", "filament_off_kept"): "꺼짐이 읽힐 때까지 다시 보낸 Filament 끄기가 확인되었습니다.",
     ("ig", "parse_error"): "Ion Gauge 응답을 읽을 수 없습니다. 이어지면 연결을 확인하세요.",
     ("*", "connected"): "장비와 연결되었습니다.",
     ("*", "connect_failed"): "장비 포트를 열 수 없습니다. 케이블·포트 번호·다른 프로그램 사용을 확인하세요.",
@@ -443,6 +451,10 @@ EVENT_KINDS: tuple = (
     ("safety", "output_off", "공정 출력 끄기", _M),
     ("plc", "uncommanded_change", "PLC 명령 없이 바뀜", _M), ("plc", "commanded_change", "PLC 명령으로 바뀜", _D),
     ("plc", "input_change", "PLC 센서 바뀜", _D), ("plc", "change_track_error", "PLC 변화 비교 오류", _D),
+    ("plc", "output_off_pending", "끄기 확인 기다림", _M), ("plc", "output_off_applied", "기다리던 끄기 확인", _M),
+    ("plc", "output_off_expired", "다시 끄기 시간 넘김", _M), ("plc", "write_dropped", "늦은 켜기 버림", _D),
+    ("ig", "filament_dropped", "늦은 Filament 명령 버림", _D), ("ig", "filament_off_kept", "Filament 다시 끄기 확인", _M),
+    ("mfc", "off_pending", "MFC 끄기 연결 뒤 적용", _M), ("mfc", "off_resumed", "MFC 끄기 다시 보냄", _M),
     ("app", "recorder_failed", "기록 저장 실패", _M), ("app", "recorder_recovered", "기록 저장 복구", _M),
     ("process", "targets", "장착 타겟 채움", _M),
     ("inventory", "targets_read_failed", "장착 타겟 읽기 실패", _M), ("inventory", "targets_read_ok", "장착 타겟 읽기 복구", _D),

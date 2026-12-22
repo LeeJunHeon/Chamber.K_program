@@ -69,6 +69,9 @@ class DcControl:
         self.started_ok = True                          # v1: OUTP ON 을 보내면 확인 없이 제어 루프 시작(DCpower.py:438-440)
 
     def _started(self, name, reason, results) -> None:
+        if reason == "CANCELLED":                       # 끄기가 켜기 순서를 취소함(W-30 보완 B3) — 실패가 아니다
+            self._emit("info", "DC 켜기 순서를 끄기가 취소함")
+            return
         if reason:
             if self.started_ok is not True:
                 self.started_ok = False

@@ -283,6 +283,7 @@ class MessageHub:
                                   if st is not None and (st.pending_idle or st.pending_restart) else None),
                 "snapshot": row, "left": dict(getattr(p, "left", {}) or {}),
                 "stopping": s.safety.engine.stopping,
+                "offPending": (s.plc.off_pending_view() or None) if hasattr(s.plc, "off_pending_view") else None,
                 "devParams": self.dev_params(),
                 "targets": self.targets(), "recipeCopy": rc.state() if (rc := getattr(s, "recipe_copy", None)) is not None else None,
                 "uplink": up.status() if (up := getattr(s, "uplink", None)) is not None else {"enabled": False},

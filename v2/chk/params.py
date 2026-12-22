@@ -478,6 +478,11 @@ PARAMS: tuple = (
        desc="명령 없이 바뀐 코일·센서를 첫 변화부터 이 시간 동안 모아 경고 하나로 냅니다. 센서 변화를 앞에 적어 Water 꺼짐 같은 "
             "원인을 먼저 보입니다.",
        note="W-30 D: 래더 연쇄 동작(냉각수 끊김 → Turbo·Rotary·MV OFF)이 한 줄로 남게."),
+    _p("ALL_STOP_RESEND_SEC", "plc", "ALL STOP 펌프·밸브 다시 끄기 한도", "s", F, 30.0, 5.0, 300.0, safety=M, apply=LIVE, src=_V2,
+       desc="PLC 통신이 끊겨 ALL STOP 의 펌프·MV·Vent·Door 끄기가 닿지 않았을 때, 끄기를 낸 뒤 이 시간 안에 통신이 돌아오면 "
+            "다시 끕니다. 넘으면 끄지 않고 알립니다.",
+       note="W-30 보완 A1(사용자 결정): 공정 출력(셔터·Ar·O2 밸브·RF·히터 RUN)은 시간 제한 없이 끈다. 늦게 돌아온 통신에 펌프가 "
+            "갑자기 꺼지지 않게 나머지 버튼 코일만 이 한도."),
     _p("BLACKBOX_SECONDS", "plc", "PLC 블랙박스 길이", "s", I, 60, 10, 600, safety=L,
        apply=RESTART, src="device/PLC.py:178 (deque 300 × 200 ms)",
         desc="PLC 내부 폴링 값을 최근 이 시간만큼 메모리에 담아 두는 블랙박스 길이입니다. PLC 통신 끊김 알림·재기동 감지 때 "

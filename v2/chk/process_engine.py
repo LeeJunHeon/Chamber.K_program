@@ -1307,6 +1307,12 @@ class ProcessEngine:
             self.rfc.tick(view.get("rf.fwd_w"), view.get("rf.ref_w"))
             self._settle_feed(view)
             self._settle_tick(view, now)
+            if self.dc_on and self.dcc.started_ok is False and self.safety is not None:
+                # DC 켜기 순서가 실패로 끝남(W-30 보완 B8) — 가스를 흘린 채 POWER_WAIT 한도를 기다리지 않고 바로 중단(정지 순서가
+                # DC_SAFE_OFF 로 끈다)
+                self._emit(ProcEvent("warn", "DC 켜기 순서가 실패해 공정을 멈춤", "DC_START_FAILED"))
+                self.safety.engine.abort("DC_START_FAILED", rule="process")
+                return
             if self.state == "MANUAL_WAIT":
                 return                                   # 수동 대기 — 실행할 블록 없음(파워 제어·안전 규칙은 그대로 돈다)
             if self.paused is not None:

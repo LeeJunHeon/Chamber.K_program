@@ -101,6 +101,7 @@ class RfPulseDriver:
         self._last = -1e9
         self.maybe_on = False                             # RF ON 을 보냈다(부분 전송 포함) — 확인된 OFF 에서만 False(W-28 H)
         self.running = False                              # 켜는 중·켜진 출력의 주인이 있다(start ~ OFF 요청) — 재시도가 새로 켠 출력을 끄지 않게
+        self._start_gen = 0                               # START 세대(W-30 보완 B4)
         self.off_retry_s: Optional[float] = None          # OFF 미확인 에피소드의 다음 재시도 간격(없으면 None)
         self._off_unconfirmed_since: Optional[float] = None
         self._off_retry_queued = False
@@ -223,9 +224,11 @@ class RfPulseDriver:
                                     f"{rp._c('RETURN_SEC'):.0f}초 동안 셋 다 읽는 시간이 {rp.fast_ms(dl):.0f} ms 안{last}")
 
     # ───────── START(v1 device/RFpulse.py:925-1080 — 단계마다 재시도, I/O 하나가 worker 요청 하나) ─────────
-    def _op(self, name: str, gen, on_done=None) -> None:
+    def _op(self, name: str, gen, on_done=None, alive: Optional[Callable[[], bool]] = None) -> None:
         """gen: yield ("x", 명령, 데이터, 응답 한도) → ("ok", 바이트) | ("err", 예외 문구) / ("sleep", 초).
-        정상 끝나면 성공. RfpError 류를 던지면 그 사유로 실패."""
+        정상 끝나면 성공. RfpError 류를 던지면 그 사유로 실패.
+        alive: 이 절차가 아직 최신인가(W-30 보완 B4) — 거짓이면 다음 단계를 넣지 않고 CANCELLED 로 끝낸다. RF ON 은 보내기 직전에
+        한 번 더 본다(OFF 가 진행 중 단계 뒤에 와도 나머지가 다시 켜지 않게)."""
         if not self.writes_allowed:
             if on_done:
                 on_done(f"rfp:{name}", "BENCH_READ_ONLY", [])
@@ -240,6 +243,9 @@ class RfPulseDriver:
                 on_done(f"rfp:{name}", reason, st["results"])
 
         def advance(value=None) -> None:
+            if alive is not None and not alive():
+                finish("CANCELLED", "끄기가 뒤에 나옴")
+                return
             try:
                 item = gen.send(value)
             except StopIteration:
@@ -256,7 +262,14 @@ class RfPulseDriver:
                 return
             _, cmd, data, limit = item
             nb, st["nb"] = st["nb"], None
-            self.worker.submit(Request("write", lambda s: self._x(s, cmd, data, limit), name=f"rfp:{name}:{cmd}",
+
+            def fn(s):
+                if alive is not None and not alive():
+                    raise Cancelled()
+                if cmd == RF_ON:
+                    self.maybe_on = True                 # 부분 전송도 켜졌을 수 있다 — 보내기 직전에(DC 와 같게)
+                return self._x(s, cmd, data, limit)
+            self.worker.submit(Request("write", fn, name=f"rfp:{name}:{cmd}",
                                        not_before=nb, exec_timeout_s=limit + self.gap_s + 0.2, confirms_link=True,
                                        on_done=lambda r: result(r)))
 
@@ -309,6 +322,8 @@ class RfPulseDriver:
             raise ValueError(f"목표 {target_w} W > RFPULSE_MAX_POWER")
         sp = int(round(target_w))
         self.running = True                                      # 이제 이 출력의 주인이 있다 — 남은 OFF 재시도는 멈춘다
+        self._start_gen += 1                                     # 켜기·끄기마다 +1 — 이 START 는 자기 세대일 때만 이어 간다(W-30 보완 B4)
+        my_gen = self._start_gen
         if self._off_unconfirmed_since is not None:
             self._off_unconfirmed_since, self.off_retry_s = None, None
             self._emit("off_retry_stop", "RF Pulse 를 다시 켜서 OFF 재시도 멈춤")
@@ -331,8 +346,7 @@ class RfPulseDriver:
             if duty is not None:
                 yield from self._exec_retry("듀티", SET_DUTY, aebus.le(int(duty), 2))
             yield from self._exec_retry("펄싱", SET_PULSING, b"\x01")
-            self.maybe_on = True                                 # 부분 전송도 켜졌을 수 있다 — 보내기 전에(DC 와 같게)
-            yield from self._exec_retry("RF ON", RF_ON, b"", self.onoff_timeout_s)
+            yield from self._exec_retry("RF ON", RF_ON, b"", self.onoff_timeout_s)   # maybe_on 은 보내기 직전(_op)
             self.set_w = float(target_w)
             yield ("sleep", self.on_settle_s)
             fb = yield from query_retry(Q_FREQ, 3)
@@ -368,13 +382,14 @@ class RfPulseDriver:
             if on_done:
                 on_done(name, r, results)
         g = gen()
+        alive = lambda: my_gen == self._start_gen
         if tick is not None:                                     # 같은 tick 의 읽기 뒤에 시작
             def delayed():
                 yield ("sleep", max(0.0, tick.t_mono + 0.1 - self.clock.monotonic()))
                 yield from g
-            self._op("start", delayed(), done)
+            self._op("start", delayed(), done, alive=alive)
         else:
-            self._op("start", g, done)
+            self._op("start", g, done, alive=alive)
 
     # ───────── 공정 중 수정(PROCESS_ADJUST) ─────────
     def adjust(self, power_w: Optional[float] = None, freq_hz: Optional[int] = None, duty: Optional[int] = None,
@@ -423,6 +438,7 @@ class RfPulseDriver:
         """1 RF OFF(2.5 s) → CSR 0 → 162 로 출력 꺼짐 확인, 안 되면 한 번 더. CSR 1(Host 아님)이면 14 Host 뒤 다시 RF OFF
         (v1 _try_csr_recovery, RFpulse.py:595-606). 확인되지 않으면(무응답·마감 지남·끊김) 켠 적 있을 때 다시 시도(W-28 I)."""
         self.running = False
+        self._start_gen += 1                                     # 진행 중 START 는 다음 단계·RF ON 을 내지 않는다(W-30 보완 B4)
 
         def fn(s):
             for attempt in (1, 2):

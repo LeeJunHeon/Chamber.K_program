@@ -110,8 +110,12 @@ def parse_valve(line: Optional[str]) -> Optional[float]:
 
 
 def parse_r69(line: str) -> str:
+    """R69 응답 "L0 bbbb"(실측 'L0 1010'·'L01100') → "bbbb". "L" 로 시작하지 않으면 다른 명령의 늦은 응답(예: 밸브 "V+100.0")
+    으로 보고 버린다(W-30 보완 B9 — 전에는 숫자만 골라 ON/OFF 로 읽었다)."""
     s = (line or "").strip()
-    payload = s[2:] if s.startswith("L0") else (s[1:] if s.startswith("L") else s)
+    if not s.startswith("L"):
+        return ""
+    payload = s[2:] if s.startswith("L0") else s[1:]
     return "".join(c for c in payload if c in "01")[:4]
 
 
@@ -159,6 +163,10 @@ class MfcDriver:
         self._sp_refresh_todo: List[int] = []            # 이번 주기 갱신에서 남은 설정점
         self._last_cmd = -1e9
         self._ops = 0                                   # 진행 중인 설정 명령(_op) 수 — 0 이 아니면 기록용 읽기(R6)가 양보
+        # W-30 보완 B6·B7 — 대상(밸브·채널 ON/OFF·채널 유량)별 세대: 같은 대상에 새 명령이 오면 앞 절차(되읽기 재전송 포함)를 멈춘다.
+        # 끄기·배기가 긴 끊김으로 끝나면 기억했다가 재연결 뒤 다시(그 사이 같은 대상에 새 명령이 없을 때만)
+        self._keys: Dict[str, int] = {}
+        self._resume: Dict[str, tuple] = {}
         self._ops_until = 0.0                           # 양보 기한 — 끝 콜백을 못 받은 명령이 R6 를 영영 막지 않게(스텝 한도)
         self.valve_yielded = 0                          # 양보해서 R6 를 보내지 않은 tick 수(시험·점검용)
         # 컨트롤러 값(W-22 E) — 읽기 상태는 워커 스레드가 바꾸고, 화면 값(params_view)은 통째로 바꿔 넣는다(허브가 읽기만)
@@ -268,10 +276,25 @@ class MfcDriver:
         except Exception:
             self.onoff_at_connect = None
         self._params_after_connect()
+        self._resume_after_connect()
         odd = [f"ch{ch}={v:g}" for ch, v in self.fs.items() if abs(v - 100.0) > 1e-9]
         if odd:
             self._emit("fs_not_100", "MFC 풀스케일이 100 이 아님(" + ", ".join(odd) + "). v1 레시피 유량이 %FS 였을 수 있으니 "
                        "실제 공정 전에 사용자 확인 필요", "MFC_FS_NOT_100")
+
+    def _resume_after_connect(self) -> None:
+        """긴 끊김으로 끝난 끄기·배기(W-30 보완 B6) — 그 뒤 같은 대상에 새 명령이 없었으면 다시 낸다(연결 초기화 뒤 줄에 선다)."""
+        todo, seen = [], set()
+        for k, (tok, name, fn) in list(self._resume.items()):
+            if id(fn) in seen:
+                continue
+            seen.add(id(fn))
+            if self._alive(tok):
+                todo.append((name, fn))
+        self._resume.clear()
+        for name, fn in todo:
+            self._emit("off_resumed", f"{name}: 재연결 뒤 미뤄 둔 끄기·배기를 다시 보냄")
+            fn()
 
     def _check_scale(self, session) -> None:
         """R33·R34(압력 레인지·단위 → FS)·R70·R71(유량 FS)·R74·R75(유량 단위)를 설정과 대조 — 확실히 다르면
@@ -595,13 +618,28 @@ class MfcDriver:
         self._op(f"param_{item}{no or ''}", gen(), done)
 
     # ───────── 쓰기(v1 재시도 — 한 I/O 씩 worker 요청) ─────────
-    def _op(self, name: str, gen, on_done=None) -> None:
+    def _claim(self, keys) -> Dict[str, int]:
+        tok = {}
+        for k in keys or ():
+            self._keys[k] = self._keys.get(k, 0) + 1
+            tok[k] = self._keys[k]
+        return tok
+
+    def _alive(self, tok: Dict[str, int]) -> bool:
+        return all(self._keys.get(k) == g for k, g in tok.items())
+
+    def _op(self, name: str, gen, on_done=None, keys=(), resume: Optional[Callable[[], None]] = None) -> None:
         """gen: 생성기 — yield ("w", 명령) / ("q", 질의) → 응답(재시도 뒤에도 무응답이면 None) / ("sleep", 초).
-        정상 끝나면 성공, MfcVerifyError 면 VERIFY_MISMATCH. 링크가 없으면 MFC_CMD_GUARD_S 안에서 기다렸다 같은 I/O 를 다시."""
+        정상 끝나면 성공, MfcVerifyError 면 VERIFY_MISMATCH. 링크가 없으면 MFC_CMD_GUARD_S 안에서 기다렸다 같은 I/O 를 다시.
+        keys: 이 절차가 다루는 대상 — 같은 대상에 뒤 명령이 오면 이 절차는 다음 I/O 를 내지 않고 CANCELLED(W-30 보완 B7).
+        resume: 끄기·배기 — 링크 없음으로 끝나면 기억했다가 재연결 뒤 다시 부른다(B6)."""
         if not self.writes_allowed:
             if on_done:
                 on_done(f"mfc:{name}", "BENCH_READ_ONLY", [])
             return
+        tok = self._claim(keys)
+        for k in keys or ():
+            self._resume.pop(k, None)                 # 같은 대상의 새 명령 — 기억해 둔 끄기는 버린다(나중 명령이 이긴다)
         t0 = self.clock.monotonic()
         guard = MFC_CMD_GUARD_S - 2.0                 # 공정 스텝 한도(MFC_CMD_GUARD_S)보다 먼저 결과를 낸다
         st: Dict[str, Any] = {"nb": None, "results": [], "done": False}
@@ -616,10 +654,17 @@ class MfcDriver:
             if reason and reason not in ("BENCH_READ_ONLY", "CANCELLED"):
                 self._emit("verify_mismatch" if reason == "VERIFY_MISMATCH" else "write_failed",
                            f"{name}: {st.get('why') or reason}", reason)
+            if reason == "LINK_DOWN" and resume is not None and self._alive(tok):
+                for k in keys:
+                    self._resume[k] = (tok, name, resume)
+                self._emit("off_pending", f"{name}: MFC 끊김이 길어 연결되면 다시 보냄", "MFC_OFF_PENDING")
             if on_done:
                 on_done(f"mfc:{name}", reason, st["results"])
 
         def advance(value=None) -> None:
+            if not self._alive(tok):
+                finish("CANCELLED")                   # 같은 대상에 뒤 명령 — 앞 절차의 재전송이 뒤 명령을 되돌리지 않게
+                return
             try:
                 item = gen.send(value)
             except StopIteration:
@@ -643,7 +688,10 @@ class MfcDriver:
             kind, cmd = item
             nb = not_before if not_before is not None else st["nb"]
             st["nb"] = None
-            fn = (lambda s: self._send(s, cmd)) if kind == "w" else (lambda s: self._query(s, cmd))
+            def fn(s):
+                if not self._alive(tok):
+                    raise Cancelled()
+                return self._send(s, cmd) if kind == "w" else self._query(s, cmd)
             self.worker.submit(Request("write", fn, on_done=lambda r: result(item, tries, r), name=f"mfc:{name}:{cmd}",
                                        not_before=nb, exec_timeout_s=self.q_timeout_s + self.gap_s + 0.2,
                                        confirms_link=(kind == "q")))
@@ -666,7 +714,7 @@ class MfcDriver:
                     st["why"] = f"{item[1]}: 링크 없음 {guard:.0f} s"
                     finish("LINK_DOWN")
             elif r.status == Status.CANCELLED:
-                finish("CANCELLED")                   # safety 요청이 큐를 비웠다
+                finish("CANCELLED")                   # safety 요청이 큐를 비웠거나 뒤 명령이 이 절차를 멈췄다
             elif r.status == Status.REJECTED:
                 finish(r.reason or "BENCH_READ_ONLY")
             else:
@@ -706,7 +754,7 @@ class MfcDriver:
                 self.ar_set = sccm
             elif ch == CH_O2:
                 self.o2_set = sccm
-        self._op(f"flow{ch}", gen(), on_done)
+        self._op(f"flow{ch}", gen(), on_done, keys=(f"q{ch}",))
 
     def _l0_gen(self, name: str, bits: str):
         """L0 쓰기 → R69 확인, 다르면 L0 1회 다시(v1 _set_onoff_mask_and_verify, MFC.py:1131-1170)."""
@@ -721,7 +769,8 @@ class MfcDriver:
     def set_onoff(self, bits: str, on_done=None) -> None:
         if not re.fullmatch(r"[01]{4}", bits):
             raise ValueError(bits)
-        self._op("onoff", self._l0_gen("onoff", bits), on_done)
+        self._op("onoff", self._l0_gen("onoff", bits), on_done, keys=("ch1", "ch2", "ch3", "ch4"),
+                 resume=(lambda: self.set_onoff(bits)) if bits == "0000" else None)
 
     def all_flow_off(self, on_done=None) -> None:
         self.set_onoff("0000", on_done)
@@ -741,7 +790,7 @@ class MfcDriver:
             b = list(bits)
             b[ch - 1] = "1" if on else "0"
             yield from self._l0_gen(name, "".join(b))
-        self._op(name, gen(), on_done)
+        self._op(name, gen(), on_done, keys=(f"ch{ch}",), resume=None if on else (lambda: self.set_channel(ch, False)))
 
     def set_sp(self, n: int, mtorr: float, on_done=None) -> None:
         """SP1·SP2·SP3·SP5: 한 검증 경로(v1 fa85e15) — Sn 쓰기 → 읽기(R1~R3·R10) → "Sn" 접두어·값(±MFC_SP_VERIFY_TOL) 확인.
@@ -801,7 +850,7 @@ class MfcDriver:
             if n not in self.sp_written:                   # ㉡ 이번 연결에서 쓴 값이 없으면 장비에 저장된 값을 한 번 읽는다(v1 에 없는 질의)
                 ans = yield ("q", SP_READ_CMD[n])
                 self._store_device_sp(n, ans, "선택")
-        self._op(f"D{n}", gen(), on_done)
+        self._op(f"D{n}", gen(), on_done, keys=("valve",))
 
     def valve(self, open_: bool, on_done=None) -> None:
         """O·C → 밸브 대기(MFC_VALVE_SETTLE_SEC) → R6 확인 5회, 2·4번째 뒤 다시 보내고 밸브 대기(v1 MFC.py:1172-1211)."""
@@ -819,14 +868,14 @@ class MfcDriver:
             yield from self._verify_loop(f"valve_{cmd}", "R6", pos_ok, self.verify_tries, resend=cmd, resend_on=(2, 4),
                                          resend_wait=settle)
             self.sp_active = 0
-        self._op(f"valve_{cmd}", gen(), on_done)
+        self._op(f"valve_{cmd}", gen(), on_done, keys=("valve",), resume=(lambda: self.valve(True)) if open_ else None)
 
     def valve_hold(self, on_done=None) -> None:
         """H — 밸브를 그 자리에(압력 제어 멈춤) [MFC p.74]. 응답 규정이 없고 v1 은 쓰지 않았다 — 되읽기 없음(블록 공정 '밸브 정지')."""
         def gen():
             yield ("w", "H")
             self.sp_active = 0
-        self._op("valve_H", gen(), on_done)
+        self._op("valve_H", gen(), on_done, keys=("valve",))
 
     def zero(self, cmd: str, on_done=None) -> None:
         """영점(L5~L8 1, Z1) — 되읽기 없음."""

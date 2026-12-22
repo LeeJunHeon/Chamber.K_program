@@ -82,6 +82,7 @@ class DcDriver:
         self.out_at_connect: Optional[bool] = None   # 연결 때 OUTP? 값
         self.maybe_on = False                        # 출력이 켜졌을 수 있다(v1 _output_maybe_on) — OFF 확인되면 거짓
         self.running = False                         # 출력을 켰다(start_output) — OFF 요청까지(v1 _is_running)
+        self._start_gen = 0                          # 켜기 요청 세대(W-30 보완 B3) — 켜기·끄기마다 +1, 켜기 단계는 자기 세대일 때만
         self.off_retry_s: Optional[float] = None     # OFF 미확인 에피소드의 다음 재시도 간격(없으면 None)
         self._off_retry_queued = False
         self._off_unconfirmed_since: Optional[float] = None
@@ -194,11 +195,22 @@ class DcDriver:
         tick 이 주어지면 그 tick 의 MEAS:ALL? 뒤(t0 + DC_CURR_WRITE_DELAY_MS)에 시작 — 쓰기가 측정을 막지 않게."""
         v = max(0.0, min(float(v_limit), self.cfg["DC_MAX_VOLTAGE"]))
         i = max(0.0, min(float(i_initial), self.cfg["DC_MAX_CURRENT"]))
+        self._start_gen += 1
+        gen = self._start_gen
+
+        def latest():
+            """이 켜기가 최신 요청인가 — 뒤에 OFF(또는 다른 켜기)가 나왔으면 이 순서를 멈춘다(W-30 보완 B3)."""
+            if gen != self._start_gen:
+                raise Cancelled()
 
         def w(cmd):
-            return lambda s: self._write(s, cmd)
+            def fn(s):
+                latest()
+                self._write(s, cmd)
+            return fn
 
         def on(s):
+            latest()                                   # OUTP ON 직전 — 끄기가 뒤에 나왔으면 보내지 않는다
             self.maybe_on = True                       # 부분 전송도 켜졌을 수 있다 — 보내기 전에(v1 DCpower.py:684)
             self._write(s, "OUTP ON")
             self.out, self.i_set = True, i
@@ -252,6 +264,8 @@ class DcDriver:
                              where: str = "OFF") -> None:
         tries = self.cfg["DC_OFF_VERIFY_TRIES"]
         self.running = False
+        self._start_gen += 1                                 # 대기·진행 중인 켜기 순서는 OUTP ON 전에 멈춘다(W-30 보완 B3)
+        self.worker.cancel_sequences("dc:start")
         answers = []
         superseded = []                                     # 이 OFF 뒤에 새 시작(start_output)이 출력의 주인이 됨
 

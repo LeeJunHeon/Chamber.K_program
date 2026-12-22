@@ -674,6 +674,8 @@ class ChkSafety:
         """공정 시작 guard(S1·S5·S19) — 사유 코드 또는 None. 레시피 검사(S35·S47)는 recipe.check_process_row."""
         if self.process.heater_gas_state != "IDLE":
             return "HEATER_GAS_ACTIVE"                                   # S5
+        if getattr(self.plc, "process_off_unconfirmed", None) and self.plc.process_off_unconfirmed():
+            return "OUTPUT_OFF_UNCONFIRMED"                              # W-30 보완 A1 — 끄기 확인 전 공정 출력
         why = self.check_mv(view)
         if why:
             return why

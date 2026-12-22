@@ -285,6 +285,24 @@ class Worker:
                       exec_timeout_s=seq.step_timeout_s, confirms_link=seq.confirms_link)
         self.submit(req)
 
+    def cancel_sequences(self, name: str, reason: str = "CANCELLED") -> int:
+        """이름이 name 인 시퀀스를 끝낸다(W-30 보완 B3 — 끄기가 대기·진행 중인 켜기 순서를 취소). 줄에 있는 단계는 CANCELLED 로
+        버리고 다음 단계는 넣지 않는다. 진행 중인 단계는 끝까지 가지만 이어지지 않는다. 각 시퀀스 on_done(name, reason)."""
+        pre = f"{name}:"
+        with self.clock.cond:
+            seqs = [q for q in self._seqs if q.name == name and not q.finished]
+            for q in seqs:
+                q.finished = True
+                self._seqs.remove(q)
+            dropped = self.queue.drain(keep=lambda r: not (r.kind == "write" and r.name.startswith(pre))) if seqs else []
+        now = self.clock.monotonic()
+        for r in dropped:
+            self._finish(Result(r, Status.CANCELLED, reason="CANCELLED", started=now, finished=now))
+        for q in seqs:
+            if q.on_done:
+                self._call(q.on_done, q.name, reason, q.results)
+        return len(seqs)
+
     def _end_seq(self, seq: Sequence, reason: Optional[str]) -> None:
         with self.clock.cond:
             seq.finished = True
@@ -301,6 +319,9 @@ class Worker:
     def _finish(self, res: Result) -> None:
         if res.request.on_done:
             res.request.on_done(res)
+
+    def _call(self, fn, *a) -> None:
+        fn(*a)
 
     def _run(self) -> None:
         while not self._stop:

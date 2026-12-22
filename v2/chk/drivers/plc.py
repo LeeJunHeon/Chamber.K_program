@@ -25,6 +25,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional
 
 from v2.common.modbus_rtu import ModbusClient, to_signed
+from v2.common.transport import Cancelled, ReadTimeout, TransportError
 from v2.common.worker import Request, Result, Worker
 from v2.chk import devices as D
 from v2.chk import snapshot_fields as SF
@@ -84,6 +85,21 @@ CHG_LABEL = {"heater_run": "히터 RUN", "rf_dac_enable": "RF DAC 출력 허용"
 BY_LABEL = {"web": "웹", "hmi": "노트북", "process": "공정", "safety": "안전 순서", "heater": "히터 엔진",
             "all_stop": "ALL STOP", "shutdown": "프로그램 종료", "pending": "보류된 히터 끄기", "app": "프로그램"}
 
+# ── 끄기 보장(W-30 보완 A1) ──
+# "마지막 명령이 끄기면, 통신이 끊겼다 돌아와도 결국 꺼지고 다시 켜지지 않는다." 끄기를 낸 대상(코일 이름·RF DAC·RF 허용·
+# 히터 RUN)을 기억했다가, 끄기 뒤에 시작한 폴링에서 꺼짐으로 읽히면 지운다. 아직 켜져 있거나 쓰기가 실패했으면 링크가 살아 있는
+# 동안 OFF_RESEND_PERIOD_S 마다 safety 순위로 다시 쓴다. 같은 대상에 나중에 켜기가 오면 지운다(꺼짐 확인 뒤 래더·사람이 켠 것은
+# 건드리지 않는다). 공정 출력은 시간 제한 없이, 나머지 버튼 코일(펌프·MV·Vent·Door …)은 끄기를 낸 지 ALL_STOP_RESEND_SEC 안에
+# 다시 쓸 수 있었을 때만 — 넘으면 끄지 않고 알린다(사용자 결정).
+PROCESS_OFF = ("ms", "s1", "s2", "ar_valve", "o2_valve", "rf_dac", "rf_dac_enable", "heater_run")
+OFF_RESEND_PERIOD_S = 1.0
+OFF_ANNOUNCE_AFTER_S = 1.5         # 쓰기가 성공했는데 이만큼 지나도 꺼짐이 읽히지 않으면 남은 것으로 알린다
+OFF_LABEL = {"rf_dac": "RF 설정값", "rf_dac_enable": "RF DAC 출력 허용"}
+
+
+def off_label(name: str) -> str:
+    return OFF_LABEL.get(name) or chg_label(name)
+
 
 def chg_label(name: str) -> str:
     if name in CHG_LABEL:
@@ -123,6 +139,7 @@ class PlcPoll:
     coils: Dict[int, bool]
     regs: List[int]
     values: Dict[str, Any]
+    t_mono: Optional[float] = None     # 읽기를 시작한 monotonic(끄기 확인 — 끄기 뒤에 시작한 폴링만 본다)
 
 
 def heater_est_current(mv: Optional[int], cfg: Dict[str, Any]) -> float:
@@ -164,8 +181,15 @@ class PlcDriver:
         self._marker_mismatch = 0
         self._first_poll = True                    # 연결 뒤 첫 폴링(M00200 실제 값으로 맞춤)
         self._residual_checked = False             # S15 남은 RUN 정리는 프로그램 실행당 한 번(v1 PLC.py:220·1019·1079)
-        self._pending_heater_off = False
-        self._pending_inflight = False
+        # 끄기 보장(W-30 보완 A1) — 이름 → {t0, by, sent, inflight, failed, ok_at}
+        self._off: Dict[str, Dict[str, Any]] = {}
+        self._off_lock = threading.Lock()
+        self._off_announced: Dict[str, float] = {}      # OUTPUT_OFF_PENDING 로 알린 이름 → 알린 시각
+        self._off_t_first: Optional[float] = None       # 이번 남은 끄기의 첫 알림 시각(OUTPUT_OFF_APPLIED 걸린 시간)
+        self._heater_off_announced = False              # 예전 heater_off_pending·applied 사건(호환)
+        self._heater_retry_said = False
+        # 대상별 세대(W-30 보완 A2) — 끄기를 내면 +1, 그 전에 만든 켜기 쓰기는 실행 직전에 버린다(RF 는 _rf_gen)
+        self._gen: Dict[str, int] = collections.defaultdict(int)
         self._wd_last_ok: Optional[float] = None   # 마지막 하트비트 성공(monotonic)
         self._wd_delay_warned = False
         self._wd_delay_max = 0.0
@@ -223,13 +247,14 @@ class PlcDriver:
     # ───────── 읽기 ─────────
     def _poll(self, session) -> PlcPoll:
         t0 = self.clock.wall()                    # 표본 시각 = 읽기를 시작한 시각
+        m0 = self.clock.monotonic()
         c = self._client(session)
         a = c.read_coils(*COILS_A)
         b = c.read_coils(*COILS_B)
         regs = c.read_regs(*REGS)
         coils = {i + COILS_A[0]: v for i, v in enumerate(a)}
         coils.update({i + COILS_B[0]: v for i, v in enumerate(b)})
-        poll = PlcPoll(t0, coils, regs, self._decode(coils, regs, self.clock.monotonic()))
+        poll = PlcPoll(t0, coils, regs, self._decode(coils, regs, self.clock.monotonic()), m0)
         self._after_poll(poll)
         return poll
 
@@ -382,10 +407,9 @@ class PlcDriver:
             if poll.values["heater.run"]:
                 self._emit("heater_residual_run", "첫 폴링에서 히터 RUN 이 켜져 있음(이전 세션)", "HEATER_RESIDUAL_RUN",
                            pv=poll.values["heater.pv"])
-        if self._pending_heater_off and self.writes_allowed and not self._pending_inflight:
-            self._pending_inflight = True            # 통신이 되면 보류된 RUN=0 을 다시(v1 PLC.py:391-394·1018-1021)
-            self._emit("heater_off_retry", "보류된 히터 OFF 다시 쓰기")
-            self.heater_run(False, on_done=lambda r: setattr(self, "_pending_inflight", False), by="pending")
+        if self._off or self._off_announced:          # 끄기 보장(W-30 보완 A1 — 예전 보류된 히터 OFF 를 합침)
+            self._off_check_poll(poll)
+            self._off_service(True)
         for f in self.fast_listeners:
             f(poll)
 
@@ -411,10 +435,9 @@ class PlcDriver:
 
     def _init_writes(self, session) -> None:
         c = self._client(session)
-        if self._pending_heater_off:
-            self._wc(c, _ADDR["heater_run"].addr, False, "pending")
-            self._pending_heater_off = False
-            self._emit("heater_off_applied", "링크가 복구되어 미룬 히터 OFF 를 적용함")
+        due = self._off_due(self.clock.monotonic(), connect=True)
+        if due:                                    # 끊긴 동안 버려진 끄기 — 연결하자마자 다시(확인은 다음 폴링)
+            self._off_write(c, due)
         self.push_heater_limits(c)
         mark = self.cfg["PLC_SESSION_MARK_REG"]
         if mark:
@@ -453,6 +476,8 @@ class PlcDriver:
             self._emit("link_up" if up else "link_down", "")
             self._prev_link = up
         self._chg_flush(now)                        # 링크가 끊겨 폴링이 없어도 모아 둔 변화는 묶음 시간 뒤 낸다
+        if self._off or self._off_announced:
+            self._off_service(up)                   # 끄기 보장 — 끊긴 동안에도 알림·시간 넘김은 본다
         if up:
             self._outage_since, self._outage_dumped = None, False
             if self.writes_allowed:
@@ -506,6 +531,197 @@ class PlcDriver:
             self.blackbox_sink(f"plc_{reason}", rows)
         return rows
 
+    # ───────── 끄기 보장(W-30 보완 A1) · 대상별 세대(A2) ─────────
+    @property
+    def _pending_heater_off(self) -> bool:
+        """예전 '보류된 히터 OFF'(v1 set_heater_run) — 끄기 기억에 합쳤다: 히터 RUN 끄기를 확인하기 전이면 참."""
+        return "heater_run" in self._off
+
+    def off_pending(self) -> List[str]:
+        """끄기를 냈는데 아직 꺼짐을 확인하지 못한 대상(시험·진단)."""
+        with self._off_lock:
+            return list(self._off)
+
+    def off_pending_view(self) -> List[Dict[str, Any]]:
+        """화면용 — 알린(쓰기 실패 또는 OFF_ANNOUNCE_AFTER_S 넘게 꺼짐 확인 안 됨) 대상."""
+        now = self.clock.monotonic()
+        with self._off_lock:
+            return [{"name": n, "label": off_label(n), "process": n in PROCESS_OFF, "sinceS": round(now - e["t0"], 1)}
+                    for n, e in self._off.items() if n in self._off_announced]
+
+    def process_off_unconfirmed(self) -> List[str]:
+        """꺼짐을 확인하지 못한 공정 출력(공정 시작 거부) — 방금 낸 끄기의 확인 대기(폴링 한 번)는 빼고."""
+        now = self.clock.monotonic()
+        with self._off_lock:
+            return [n for n, e in self._off.items() if n in PROCESS_OFF
+                    and (n in self._off_announced or e["failed"] or now - e["t0"] >= OFF_RESEND_PERIOD_S)]
+
+    def _off_mark(self, names, by: str) -> None:
+        """끄기를 냄 — 대상별 세대 +1(그 전에 만든 켜기 쓰기는 버려진다), 기억(이미 있으면 새로)."""
+        if not self.writes_allowed:
+            return
+        now = self.clock.monotonic()
+        with self._off_lock:
+            for n in names:
+                self._gen[n] += 1
+                self._off[n] = {"t0": now, "by": by or "app", "sent": now, "inflight": True, "failed": False, "ok_at": None}
+
+    def _off_clear_on(self, names) -> None:
+        """같은 대상에 나중에 켜기 — 기억을 지운다(나중의 명령이 이긴다)."""
+        with self._off_lock:
+            for n in names:
+                self._off.pop(n, None)
+
+    def _stale_on(self, name: str, gen: int) -> bool:
+        """켜기 쓰기를 실행하기 직전 — 만든 뒤에 그 대상 끄기가 나왔으면 버린다(W-30 보완 A2)."""
+        if self._gen[name] == gen:
+            return False
+        self._emit("write_dropped", f"끄기 뒤 늦게 실행된 켜기를 버림({off_label(name)})", name=name)
+        return True
+
+    def _off_done(self, names) -> Callable[[Result], None]:
+        def done(res: Result) -> None:
+            with self._off_lock:
+                for n in names:
+                    e = self._off.get(n)
+                    if e is None:
+                        continue
+                    e["inflight"] = False
+                    if res.status == "rejected":           # bench 등 — 쓸 수 없는 것은 기억하지 않는다
+                        self._off.pop(n, None)
+                    elif e["ok_at"] is None or e["ok_at"] < e["sent"]:
+                        e["failed"] = res.status != "ok" or e["failed"]
+        return done
+
+    def _off_write(self, c: ModbusClient, names, by: Optional[str] = None) -> None:
+        """대상별 끄기 쓰기(worker 스레드). 성공한 대상은 ok_at. 통신 오류면 나머지를 그만두고 올린다."""
+        errs = []
+        for n in names:
+            e = self._off.get(n)
+            b = by or (e["by"] if e else "app")
+            try:
+                if n == "rf_dac":
+                    c.write_reg(_ADDR["rf_dac"].addr, 0)
+                    self._rf_set_w = 0.0
+                else:
+                    self._wc(c, _ADDR[n].addr, False, b)
+                    if n == "rf_dac_enable":
+                        self._rf_enabled = False
+                with self._off_lock:
+                    e = self._off.get(n)
+                    if e is not None:
+                        e["ok_at"], e["failed"] = self.clock.monotonic(), False
+            except (Cancelled, ReadTimeout, TransportError):
+                raise
+            except Exception as ex:
+                errs.append(f"{off_label(n)}: {ex!r}")
+        if errs:
+            raise RuntimeError("끄기 쓰기 일부 실패: " + "; ".join(errs))
+
+    def _off_is_off(self, name: str, poll: PlcPoll) -> bool:
+        if name == "rf_dac":
+            return poll.regs[_ADDR["rf_dac"].addr] == 0
+        return not poll.coils[_ADDR[name].addr]
+
+    def _off_check_poll(self, poll: PlcPoll) -> None:
+        """끄기 뒤에 시작한 폴링에서 꺼짐 → 지운다. 쓰기가 성공한 뒤에도 켜짐 → 다시 쓸 것으로."""
+        t = poll.t_mono
+        confirmed = []
+        with self._off_lock:
+            for n, e in list(self._off.items()):
+                if t is None or t < e["t0"]:
+                    continue
+                if self._off_is_off(n, poll):
+                    del self._off[n]
+                    confirmed.append(n)
+                elif e["ok_at"] is not None and t >= e["ok_at"]:
+                    e["failed"] = True
+            done = [n for n in confirmed if n in self._off_announced]
+            self._off_confirmed = getattr(self, "_off_confirmed", []) + done
+        if "heater_run" in confirmed and self._heater_off_announced:
+            self._heater_off_announced, self._heater_retry_said = False, False
+            self._emit("heater_off_applied", "보류된 히터 OFF 적용")
+
+    def _off_due(self, now: float, connect: bool = False) -> List[str]:
+        """지금 다시 쓸 대상 — 공정 출력은 늘, 나머지는 끄기를 낸 지 ALL_STOP_RESEND_SEC 안. 연결 직후(connect)는 진행 중 요청과
+        관계없이 모두, 평소는 실패·켜짐이 읽힌 것만 OFF_RESEND_PERIOD_S 마다."""
+        limit = float(self.cfg.get("ALL_STOP_RESEND_SEC", 30.0))
+        out = []
+        with self._off_lock:
+            for n, e in self._off.items():
+                if n not in PROCESS_OFF and now - e["t0"] > limit:
+                    continue
+                if connect or (e["failed"] and not e["inflight"] and now - e["sent"] >= OFF_RESEND_PERIOD_S):
+                    e["sent"], e["failed"] = now, False
+                    e["inflight"] = e["inflight"] or not connect
+                    out.append(n)
+        return sorted(out, key=lambda n: (n not in PROCESS_OFF, n))
+
+    def _off_service(self, link_ok: bool) -> None:
+        """알림(OUTPUT_OFF_PENDING·APPLIED·EXPIRED)과 다시 쓰기. worker 스레드(폴링 뒤)와 tick 스레드에서."""
+        now = self.clock.monotonic()
+        limit = float(self.cfg.get("ALL_STOP_RESEND_SEC", 30.0))
+        expired, announce, applied = [], [], None
+        with self._off_lock:
+            for n, e in list(self._off.items()):
+                if n not in PROCESS_OFF and now - e["t0"] > limit and not e["inflight"]:
+                    del self._off[n]
+                    expired.append(n)
+                    self._off_announced.pop(n, None)
+                    continue
+                if n not in self._off_announced and (e["failed"] or now - e["t0"] >= OFF_ANNOUNCE_AFTER_S):
+                    self._off_announced[n] = now
+                    announce.append(n)
+            if announce and self._off_t_first is None:
+                self._off_t_first = now
+            pend = [n for n in self._off_announced if n in self._off]
+            for n in [n for n in self._off_announced if n not in self._off]:
+                del self._off_announced[n]
+            if not self._off_announced and self._off_t_first is not None and not announce:
+                applied = (list(getattr(self, "_off_confirmed", [])), now - self._off_t_first)
+                self._off_t_first, self._off_confirmed = None, []
+        if expired:
+            self._emit_lv("warn", "output_off_expired",
+                          f"{'·'.join(off_label(n) for n in expired)} 끄기를 낸 지 {limit:g} s 안에 PLC 통신이 돌아오지 않아 "
+                          f"끄지 않음 · 상태 확인", "OUTPUT_OFF_EXPIRED", names=expired, limit_s=limit)
+        if announce:
+            self._emit_lv("error", "output_off_pending",
+                          f"끄기 확인 안 됨: {'·'.join(off_label(n) for n in pend)} · PLC 통신이 돌아오면 자동으로 끔",
+                          "OUTPUT_OFF_PENDING", names=pend, labels=[off_label(n) for n in pend])
+        if applied is not None and applied[0]:
+            self._emit_lv("info", "output_off_applied",
+                          f"기다리던 끄기 확인: {'·'.join(off_label(n) for n in applied[0])} ({applied[1]:.1f} s 걸림)",
+                          "OUTPUT_OFF_APPLIED", names=applied[0], took_s=round(applied[1], 1))
+        if link_ok and self.writes_allowed:
+            due = self._off_due(now)
+            if due:
+                self._off_resend(due)
+
+    def _off_resend(self, names: List[str]) -> None:
+        if "heater_run" in names and not self._heater_retry_said:
+            self._heater_retry_said = True
+            self._emit("heater_off_retry", "보류된 히터 OFF 다시 쓰기")
+        self.submit_write("끄기 다시 " + ",".join(names), lambda s: self._off_write(self._client(s), names),
+                          kind="safety", on_done=self._off_done(names))
+
+    def _off_submit(self, what: str, names, by: str, kind: str, on_done, extra=None, purge: bool = False) -> None:
+        """끄기 명령 — 기억하고 쓰기. extra(c) 는 같은 요청 안에서 대상 쓰기 뒤에."""
+        names = list(names)
+        self._off_mark(names, by)
+        mark = self._off_done(names)
+
+        def fn(s):
+            c = self._client(s)
+            self._off_write(c, names, by)
+            if extra is not None:
+                extra(c)
+
+        def done(res: Result) -> None:
+            mark(res)
+            if on_done:
+                on_done(res)
+        self.submit_write(what, fn, kind=kind, on_done=done, purge=purge)
+
     # ───────── 쓰기(타입 있음) ─────────
     def submit_write(self, name: str, fn: Callable, kind: str = "write", purge: bool = False,
                      on_done: Optional[Callable[[Result], None]] = None) -> None:
@@ -518,33 +734,48 @@ class PlcDriver:
         a = _ADDR[name]
         if a.kind != "coil" or "W" not in a.access:
             raise ValueError(f"{name}: 쓸 수 없는 주소")
-        self.submit_write(f"{name}={int(on)}", lambda s: self._wc(self._client(s), a.addr, on, by), on_done=on_done)
+        if not on:                                  # 끄기 — 기억했다가 확인될 때까지(W-30 보완 A1)
+            self._off_submit(f"{name}=0", [name], by, "write", on_done)
+            return
+        self._off_clear_on([name])
+        gen = self._gen[name]
+
+        def fn(s):
+            if self._stale_on(name, gen):           # 만든 뒤 끄기가 나왔음 — 버린다(A2)
+                return
+            self._wc(self._client(s), a.addr, True, by)
+        self.submit_write(f"{name}=1", fn, on_done=on_done)
 
     def heater_set_sv(self, temp_c: float, on_done=None) -> None:
         raw = max(0, min(32767, _X10(temp_c)))
         self.submit_write(f"SV={temp_c}", lambda s: self._client(s).write_reg(_ADDR["heater_sv"].addr, raw), on_done=on_done)
 
     def heater_run(self, on: bool, on_done=None, by: str = "app") -> None:
-        """RUN 쓰기. OFF 는 링크가 없거나 쓰기가 실패하면 보류했다가 다음 통신 성공 때 다시 쓰고, 성공하면 보류 해제
-        (v1 set_heater_run, device/PLC.py:1275-1295). ON 은 보관하지 않는다."""
-        if not on and not self.link_up:
-            self._pending_heater_off = True
+        """RUN 쓰기. ON 은 write 순위, OFF 는 safety 순위 — OFF 는 끄기 기억(W-30 보완 A1)에 넣어 링크가 없거나 쓰기가
+        실패하면 통신이 되는 대로 다시 쓰고, 꺼짐이 읽히면 지운다(v1 set_heater_run, device/PLC.py:1275-1295 를 합침).
+        OFF 를 내면 그 전에 만든 ON 쓰기는 실행 직전에 버린다(A2)."""
+        addr = _ADDR["heater_run"].addr
+        if on:
+            self._off_clear_on(["heater_run"])
+            gen = self._gen["heater_run"]
+
+            def fn(s):
+                if self._stale_on("heater_run", gen):
+                    return
+                self._wc(self._client(s), addr, True, by)
+            self.submit_write("RUN=1", fn, on_done=on_done)
+            return
+        if not self.link_up and self.writes_allowed and not self._heater_off_announced:
+            self._heater_off_announced = True
             self._emit("heater_off_pending", "링크가 없어 히터 OFF 를 미룸(복구 때 적용)")
-        kind = "write" if on else "safety"
 
         def done(res: Result) -> None:
-            if not on and res.status != "rejected":
-                if res.status == "ok":
-                    if self._pending_heater_off:
-                        self._emit("heater_off_applied", "보류된 히터 OFF 적용")
-                    self._pending_heater_off = False
-                elif not self._pending_heater_off:
-                    self._pending_heater_off = True
-                    self._emit("heater_off_pending", f"히터 OFF 쓰기 실패({res.reason or res.status})로 미룸(통신이 되면 다시)")
+            if res.status not in ("ok", "rejected") and not self._heater_off_announced:
+                self._heater_off_announced = True
+                self._emit("heater_off_pending", f"히터 OFF 쓰기 실패({res.reason or res.status})로 미룸(통신이 되면 다시)")
             if on_done:
                 on_done(res)
-        self.submit_write(f"RUN={int(on)}", lambda s: self._wc(self._client(s), _ADDR["heater_run"].addr, on, by),
-                          kind=kind, on_done=done)
+        self._off_submit("RUN=0", ["heater_run"], by, "safety", done)
 
     def heater_reset(self, on_done=None) -> None:
         self.submit_write("RST", lambda s: self._client(s).write_coil(_ADDR["heater_rst"].addr, True), on_done=on_done)
@@ -573,6 +804,8 @@ class PlcDriver:
 
     def rf_set_power(self, watts: float, on_done=None, by: str = "process") -> None:
         dac = rf_power_to_dac(watts, self.cfg)
+        if dac > 0:
+            self._off_clear_on(["rf_dac", "rf_dac_enable"])     # 나중의 켜기가 이긴다(W-30 보완 A1)
         gen = self._rf_gen
 
         def fn(s):
@@ -588,17 +821,13 @@ class PlcDriver:
 
     def rf_off(self, on_done=None, by: str = "app") -> None:
         self._rf_kill()
-
-        def fn(s):
-            c = self._client(s)
-            c.write_reg(_ADDR["rf_dac"].addr, 0)
-            self._wc(c, _ADDR["rf_dac_enable"].addr, False, by)
-            self._rf_enabled, self._rf_set_w = False, 0.0
-        self.submit_write("RF OFF", fn, kind="safety", on_done=on_done)
+        self._off_submit("RF OFF", ["rf_dac", "rf_dac_enable"], by, "safety", on_done)
 
     def rf_write_dac(self, counts: int, on_done=None, by: str = "process") -> None:
         """RF 제어 루프의 DAC 쓰기(write 우선순위) — 0 보다 크면 enable 을 먼저 켠다(v1 send_rfpower_command)."""
         counts = max(0, min(D.RF_DAC_FULL_SCALE, int(counts)))
+        if counts > 0:
+            self._off_clear_on(["rf_dac", "rf_dac_enable"])
         gen = self._rf_gen
 
         def fn(s):
@@ -616,6 +845,9 @@ class PlcDriver:
         제어 루프 DAC 쓰기는 버린다(세대 +1 — W-23 H4)."""
         counts = max(0, int(counts))
         self._rf_kill()
+        if counts == 0:                              # 0 은 끄기 — 기억(W-30 보완 A1)
+            self._off_submit("RF DAC=0", ["rf_dac"], "safety", "safety", on_done)
+            return
 
         def fn(s):
             self._client(s).write_reg(_ADDR["rf_dac"].addr, counts)
@@ -628,17 +860,14 @@ class PlcDriver:
             if _ADDR[n].kind != "coil" or "W" not in _ADDR[n].access:
                 raise ValueError(f"{n}: 쓸 수 없는 주소")
 
-        def fn(s):
-            c = self._client(s)
-            for a in addrs:
-                self._wc(c, a, False, by)
-        self.submit_write("OFF " + ",".join(names), fn, kind="safety", on_done=on_done)
+        del addrs
+        self._off_submit("OFF " + ",".join(names), names, by, "safety", on_done)
 
     def outputs_off(self, on_done=None, by: str = "all_stop") -> None:
         """ALL STOP 의 PLC_OUTPUTS_OFF — v1 비상 정지(device/PLC.py:1390-1447)와 같게: 버튼 코일 15개(v1 PLC_COIL_MAP,
         펌프·밸브 포함) 전부 OFF → 히터 RUN=0(HEATER_ENABLED) → D00040=0(v2 추가) → M00200(DAC enable)=0.
         매핑된 코일의 연속 구간만 FC15, 하나면 FC5(매핑 안 된 래더 비트는 건드리지 않는다). v1 처럼 한 쓰기가 실패해도
-        나머지를 계속 쓰고, 하나라도 실패하면 결과는 실패 — 히터 RUN=0 을 못 썼으면 보류(다음 통신 성공 때 다시)."""
+        나머지를 계속 쓰고, 하나라도 실패하면 결과는 실패 — 못 쓴 것은 끄기 기억이 다시 쓴다(W-30 보완 A1)."""
         from v2.chk.commands import PLC_BUTTONS
         addrs = sorted(_ADDR[b.addr].addr for b in PLC_BUTTONS)
         runs, start, prev = [], addrs[0], addrs[0]
@@ -649,8 +878,19 @@ class PlcDriver:
                 runs.append((start, prev))
                 start = prev = a
         runs.append((start, prev))
-        run_off = {"ok": False}
+        names = [b.addr for b in PLC_BUTTONS] + (["heater_run"] if self.cfg["HEATER_ENABLED"] else []) + ["rf_dac", "rf_dac_enable"]
+        by_addr = {_ADDR[n].addr: n for n in names if n != "rf_dac"}
         self._rf_kill()                                   # ALL STOP — 그 전에 만든 RF DAC 쓰기는 버린다(W-23 H4)
+        self._off_mark(names, by)                         # 끄기 기억(W-30 보완 A1) — 펌프·밸브는 ALL_STOP_RESEND_SEC 안에만 다시
+        mark = self._off_done(names)
+
+        def ok(*ns):
+            with self._off_lock:
+                t = self.clock.monotonic()
+                for n in ns:
+                    e = self._off.get(n)
+                    if e is not None:
+                        e["ok_at"], e["failed"] = t, False
 
         def fn(s):
             c = self._client(s)
@@ -665,22 +905,24 @@ class PlcDriver:
                     return False
             for lo, hi in runs:
                 if lo == hi:
-                    w(f"코일 {lo}", self._wc, c, lo, False, by)
-                else:
-                    w(f"코일 {lo}..{hi}", self._wcs, c, lo, [False] * (hi - lo + 1), by)
+                    if w(f"코일 {lo}", self._wc, c, lo, False, by):
+                        ok(by_addr[lo])
+                elif w(f"코일 {lo}..{hi}", self._wcs, c, lo, [False] * (hi - lo + 1), by):
+                    ok(*(by_addr[a] for a in range(lo, hi + 1) if a in by_addr))
             if self.cfg["HEATER_ENABLED"]:
                 if w("히터 RUN=0", self._wc, c, _ADDR["heater_run"].addr, False, by):
-                    run_off["ok"], self._pending_heater_off = True, False
-            w("D00040=0", c.write_reg, _ADDR["rf_dac"].addr, 0)
+                    ok("heater_run")
+            if w("D00040=0", c.write_reg, _ADDR["rf_dac"].addr, 0):
+                ok("rf_dac")
             if w("M00200=0", self._wc, c, _ADDR["rf_dac_enable"].addr, False, by):
                 self._rf_enabled = False
+                ok("rf_dac_enable")
             self._rf_set_w = 0.0
             if errs:
                 raise RuntimeError("ALL STOP 출력 OFF 일부 실패: " + "; ".join(errs))
 
         def done(res: Result) -> None:
-            if not run_off["ok"] and self.cfg["HEATER_ENABLED"] and res.status != "rejected":
-                self._pending_heater_off = True          # RUN=0 을 못 썼으면(링크 없음 포함) 보류 — 다음 통신 성공 때 다시
+            mark(res)                                     # 못 쓴 것(링크 없음 포함)은 통신이 되는 대로 다시
             if on_done:
                 on_done(res)
         self.submit_write("ALL STOP 출력 OFF", fn, kind="safety", purge=True, on_done=done)
